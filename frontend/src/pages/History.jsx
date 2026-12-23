@@ -3,6 +3,7 @@ import { useApi } from '../hooks/useApi'
 import { buyWanderAuctionUrl } from '../utils/buywander'
 import { getAllImgs } from '../utils/images'
 import { DialogPanel } from '../components/a11y'
+import { SellerNotes } from '../components/SellerNotes'
 
 // ─── History detail modal ─────────────────────────────────────────────────────
 
@@ -162,15 +163,7 @@ function HistoryDetailModal({ record, priceCache, onClose }) {
             </div>
           )}
 
-          {/* Seller notes */}
-          {(item.notes || item.sellerNotes) && (
-            <div>
-              <h3 className="text-xs font-semibold text-gray-400 uppercase tracking-wide mb-1">Seller Notes</h3>
-              <p className="text-sm text-gray-300 whitespace-pre-line leading-relaxed">
-                {item.notes || item.sellerNotes}
-              </p>
-            </div>
-          )}
+          <SellerNotes listing={detail} />
 
           {/* Price comparison */}
           <div>

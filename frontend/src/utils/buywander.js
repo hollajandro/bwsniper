@@ -1,4 +1,5 @@
 const BUY_WANDER_AUCTIONS_URL = 'https://www.buywander.com/auctions'
+const BUY_WANDER_SHOP_URL = 'https://www.buywander.com/shop'
 const LEGACY_UUID_AUCTION_PATH = /^\/auction\/([0-9a-f-]+)\/?$/i
 
 function legacyAuctionId(url) {
@@ -22,4 +23,10 @@ export function buyWanderAuctionUrl(auction) {
   if (url && !legacyId && !/^https?:\/\/(?:www\.)?buywander\.com\/auctions\/?$/.test(url)) return url
 
   return legacyId ? `${BUY_WANDER_AUCTIONS_URL}?auctionId=${encodeURIComponent(legacyId)}` : ''
+}
+
+export function buyWanderOfferUrl(offerId) {
+  if (!offerId) return ''
+  const query = new URLSearchParams({ auctionFilters: 'BuyNow', buyNowOfferId: offerId })
+  return `${BUY_WANDER_SHOP_URL}?${query}`
 }

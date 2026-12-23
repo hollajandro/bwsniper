@@ -158,6 +158,55 @@ def test_search_stops_when_current_api_returns_no_cursor():
     assert fetch_active_auctions(session)["hasNextPage"] is False
 
 
+def test_buy_now_search_keeps_only_offers_and_preserves_fixed_prices_and_facets():
+    cursor = {"version": 1, "searchType": "BuyNowOnly", "buyNow": [123, "offer-1"]}
+    offer = {
+        "offerId": "offer-1",
+        "price": 29.98,
+        "item": {"title": "Camera", "publicNotes": "Missing cable"},
+    }
+    mixed = {
+        "items": [
+            {"type": "BuyNow", "auction": None, "buyNow": offer},
+            {"type": "Auction", "auction": {"id": "auction-1"}, "buyNow": None},
+        ],
+        "cursor": cursor,
+        "aggregations": [
+            {
+                "_aggregations": {
+                    "product_category_count": {
+                        "buckets": [{"key": "Electronics", "doc_count": 12}],
+                    }
+                }
+            }
+        ],
+    }
+    session = FakeSession([make_response(200, mixed), make_response(200, mixed)])
+
+    fixed = fetch_active_auctions(
+        session, buy_now=True, categories=["Electronics"], cursor=cursor
+    )
+    auctions = fetch_active_auctions(session)
+
+    assert session.calls[0]["json"]["includeBuyNow"] is True
+    assert session.calls[0]["json"]["filter"] == "BuyNow"
+    assert session.calls[0]["json"]["categories"] == ["Electronics"]
+    assert session.calls[0]["json"]["cursor"] == cursor
+    assert fixed["items"] == [{**offer, "id": "offer-1"}]
+    assert fixed["cursor"] == cursor
+    assert fixed["hasNextPage"] is True
+    assert fixed["categories"] == ["Electronics"]
+    assert auctions["items"] == [{"id": "auction-1"}]
+
+
+def test_buy_now_request_rejects_watched_mode():
+    from pydantic import ValidationError
+    from app.db.schemas import AuctionSearchParams
+
+    with pytest.raises(ValidationError, match="Watched cannot be combined"):
+        AuctionSearchParams(login_id="login-1", buy_now=True, watching=True)
+
+
 def test_search_preserves_flat_my_auctions_results():
     payload = {"items": [{"id": "auction-1"}], "hasNextPage": True, "totalPages": 2}
     session = FakeSession([make_response(200, payload=payload)])
@@ -206,7 +255,9 @@ def test_search_route_forwards_cursor_and_normalizes_results(monkeypatch):
     )
 
     result = routes.search_auctions(
-        AuctionSearchParams(login_id="login-1", cursor=cursor, sort_by="LowestBid"),
+        AuctionSearchParams(
+            login_id="login-1", cursor=cursor, sort_by="LowestBid", categories=["Tools"]
+        ),
         user=SimpleNamespace(id="user-1"),
         db=SimpleNamespace(),
     )
@@ -215,6 +266,7 @@ def test_search_route_forwards_cursor_and_normalizes_results(monkeypatch):
     assert result["hasNextPage"] is False
     assert session.calls[0]["json"]["cursor"] == cursor
     assert session.calls[0]["json"]["sortBy"] == "CurrentPriceLowest"
+    assert session.calls[0]["json"]["categories"] == ["Tools"]
 
 
 def test_login_handles_email_verification_response():

@@ -16,9 +16,10 @@ import { useSearchParams } from 'react-router-dom'
 import { useApi, fmtApiError } from '../hooks/useApi'
 import { useWebSocket } from '../hooks/useWebSocket'
 import { useAuth } from '../context/AuthContext'
-import { buyWanderAuctionUrl } from '../utils/buywander'
+import { buyWanderAuctionUrl, buyWanderOfferUrl } from '../utils/buywander'
 import { getAllImgs } from '../utils/images'
 import { DialogPanel, activateOnEnterOrSpace } from '../components/a11y'
+import { SellerNotes, sellerNotesFor } from '../components/SellerNotes'
 
 const LEGACY_SORTS = [
   { value: 'EndingSoonest',       label: 'Ending Soonest' },
@@ -72,7 +73,13 @@ const IMG_H    = { small: 'h-20',      medium: 'h-28',     large: 'h-[21rem]' }
 const IMG_MAXH = { small: 'max-h-20',  medium: 'max-h-28', large: 'max-h-[21rem]' }
 
 // Tab identifiers — single source of truth to avoid stringly-typed comparisons
-const TABS = /** @type {const} */ ({ LIVE: 'live', ENDED: 'ended', RECENT: 'recent' })
+const TABS = /** @type {const} */ ({ LIVE: 'live', BUY_NOW: 'buy-now', ENDED: 'ended', RECENT: 'recent' })
+const BROWSE_VIEWS = {
+  grid: 'Filter-first Grid',
+  shelf: 'Category Shelf',
+  split: 'Split View',
+  list: 'List View',
+}
 
 export function auctionIdentityKeys(auction) {
   return [
@@ -251,71 +258,22 @@ export function recentAuctionSummary(auction) {
   }
 }
 
-function textValue(value) {
-  if (typeof value === 'string') return value.trim()
-  if (Array.isArray(value)) return value.map(textValue).filter(Boolean).join('\n')
-  if (value && typeof value === 'object') {
-    return textValue(value.text)
-      || textValue(value.note)
-      || textValue(value.notes)
-      || textValue(value.body)
-      || textValue(value.content)
-      || textValue(value.description)
-      || textValue(value.value)
-  }
-  return ''
-}
-
-function firstText(...values) {
-  for (const value of values) {
-    const text = textValue(value)
-    if (text) return text
-  }
-  return ''
-}
-
-function sellerNotesFor(detail, auction, item) {
-  const detailAuction = detail?.auction || detail?.data || {}
-  const candidates = [
-    item,
-    detail?.item,
-    detailAuction?.item,
-    detail?.product,
-    detailAuction?.product,
-    detail,
-    detailAuction,
-    auction?.item,
-    auction,
-  ]
-  const fields = [
-    'sellerNotes',
-    'sellerNote',
-    'seller_notes',
-    'auctionNotes',
-    'auctionNote',
-    'itemNotes',
-    'itemNote',
-    'conditionNotes',
-    'conditionNote',
-    'inspectionNotes',
-    'inspectionNote',
-    'notes',
-    'note',
-    'comments',
-    'comment',
-  ]
-
-  return firstText(...candidates.flatMap(source =>
-    source ? fields.map(field => source[field]) : []
-  ))
-}
-
 function fmtSecs(s) {
   if (s === null || s === undefined || s < 0) return 'Ended'
   s = Math.floor(s)
   if (s >= 3600) return `${Math.floor(s / 3600)}h ${Math.floor((s % 3600) / 60)}m`
   if (s >= 60)   return `${Math.floor(s / 60)}m ${s % 60}s`
   return `${s}s`
+}
+
+function listingPrice(listing) {
+  const amount = listing.offerId ? listing.price : listing.winningBid?.amount
+  return typeof amount === 'number' && Number.isFinite(amount) ? `$${amount.toFixed(2)}` : '—'
+}
+
+function categoryMatches(auction, categories) {
+  const item = auction.item || {}
+  return categories.includes(item.parentCategoryName) || categories.includes(item.categoryName)
 }
 
 export function auctionUrl(auction) {
@@ -349,6 +307,9 @@ function createWatchSnapshot(auction) {
       model: item.model,
       imageUrl: getItemImage(item),
       handle: item.handle,
+      categoryName: item.categoryName,
+      parentCategoryName: item.parentCategoryName,
+      publicNotes: sellerNotesFor(auction),
     },
   }
 }
@@ -484,7 +445,6 @@ function AuctionDetailModal({ auction, loginId, logins, defaultSnipeSec, priceCa
   const url      = auctionUrl(detail || auction)
 
   const description = item.description || item.longDescription || item.details || ''
-  const notes = sellerNotesFor(detail, auction, item)
 
   const bids = detail?.computedBidHistory || detail?.bidHistory || detail?.bids || []
   const sortedBids = [...bids].sort((a, b) => (b.amount || 0) - (a.amount || 0))
@@ -642,17 +602,7 @@ function AuctionDetailModal({ auction, loginId, logins, defaultSnipeSec, priceCa
             </div>
           )}
 
-          {/* Seller notes */}
-          {!loadingDetail && notes && (
-            <div>
-              <h3 className="text-xs font-semibold text-gray-400 uppercase tracking-wide mb-1">
-                Seller Notes
-              </h3>
-              <p className="text-sm text-gray-300 whitespace-pre-line leading-relaxed">
-                {notes}
-              </p>
-            </div>
-          )}
+          <SellerNotes listing={detail} fallback={auction} />
 
           {/* Your Snipe panel */}
           {snipe && (
@@ -1165,6 +1115,113 @@ function BulkSnipeModal({ auctions, logins, defaultSnipeSec, onClose, onSubmit }
   )
 }
 
+function ListingPreview({ listing, loginId, onDetails }) {
+  const { get } = useApi()
+  const [detail, setDetail] = useState(null)
+  const offer = Boolean(listing.offerId)
+  const auctionId = listing.id
+  useEffect(() => {
+    if (offer || !auctionId || !loginId) return undefined
+    let active = true
+    get(`/auctions/${encodeURIComponent(auctionId)}?login_id=${encodeURIComponent(loginId)}`)
+      .then(res => res.ok ? res.json() : null)
+      .then(data => { if (data && active) setDetail(data) })
+      .catch(() => {}) // The preview still has the search result.
+    return () => { active = false }
+  }, [auctionId, get, loginId, offer])
+
+  const item = detail?.item || listing.item || {}
+  const image = getItemImage(item) || getItemImage(listing.item)
+  const url = offer ? buyWanderOfferUrl(listing.offerId) : auctionUrl(listing)
+  return (
+    <div className="space-y-3">
+      {image && <img src={image} alt={item.title || ''} className="w-full h-40 object-contain rounded bg-gray-950" />}
+      <div>
+        <p className="text-xs text-gray-400">{item.parentCategoryName || item.categoryName}</p>
+        <p className="text-lg font-semibold text-white break-words">{item.title || listing.item?.title || '(Untitled)'}</p>
+        <div className="flex items-center gap-2 mt-1">
+          <strong className="text-white tabular-nums">{listingPrice(detail || listing)}</strong>
+          <span className="text-xs text-gray-400">{offer ? 'Fixed price' : detail || !listing.isWatchedCache ? 'Current bid' : 'Saved bid'}</span>
+          <ConditionBadge condition={item.condition} />
+        </div>
+      </div>
+      <SellerNotes listing={detail} fallback={listing} />
+      <div className="flex gap-2 flex-wrap">
+        {!offer && <button type="button" className="btn btn-primary" onClick={() => onDetails(listing)}>Open full details</button>}
+        {url && <a href={url} target="_blank" rel="noreferrer" className="btn btn-secondary">View on BuyWander</a>}
+      </div>
+    </div>
+  )
+}
+
+function SplitListings({ items, loginId, selected, onSelect, onDetails }) {
+  const [previewId, setPreviewId] = useState(null)
+  const preview = items.find(item => item.id === previewId) || items[0]
+  const previewPanel = useRef(null)
+  return (
+    <div className="grid gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)] items-start">
+      <aside ref={previewPanel} aria-label="Listing preview" className="card p-4 lg:sticky lg:top-0 lg:order-last min-w-0">
+        <ListingPreview key={preview.id} listing={preview} loginId={loginId} onDetails={onDetails} />
+      </aside>
+      <ul className="space-y-2 min-w-0" aria-label="Listings">
+        {items.map(listing => {
+          const title = listing.item?.title || '(Untitled)'
+          const image = getItemImage(listing.item)
+          const previewing = listing.id === preview.id
+          return (
+            <li key={listing.id} data-auction-id={listing.id} className="card flex items-center gap-2 px-2">
+              {!listing.offerId && (
+                <input type="checkbox" aria-label={`Select ${title}`} checked={selected.has(listing.id)}
+                  onChange={() => onSelect(listing.id)} className="w-4 h-4 shrink-0 accent-bw-blue" />
+              )}
+              <button type="button" aria-pressed={previewing} aria-label={`Preview ${title}`}
+                onClick={() => {
+                  setPreviewId(listing.id)
+                  if (window.matchMedia?.('(max-width: 1023px)').matches) {
+                    previewPanel.current?.scrollIntoView({ block: 'nearest' })
+                  }
+                }}
+                className={`min-w-0 flex-1 text-left flex items-center gap-3 rounded-lg px-2 py-2 my-1 ${previewing ? 'bg-bw-blue/20' : 'hover:bg-gray-800'}`}>
+                {image && <img src={image} alt="" loading="lazy" className="w-10 h-10 shrink-0 object-contain rounded bg-gray-950" />}
+                <span className="min-w-0 flex-1">
+                  <span className="block text-sm font-medium text-white truncate">{title}</span>
+                  <span className="text-xs text-gray-400">{listing.offerId ? 'Fixed price' : listing.isWatchedCache ? 'Saved bid' : 'Current bid'}</span>
+                </span>
+                <strong className="text-sm text-white tabular-nums">{listingPrice(listing)}</strong>
+              </button>
+            </li>
+          )
+        })}
+      </ul>
+    </div>
+  )
+}
+
+function OfferCards({ offers, layout, onDetails }) {
+  return (
+    <div className={layout === 'list' ? 'grid gap-2' : GRID_COLS[layout]}>
+      {offers.map(offer => {
+        const item = offer.item || {}
+        const image = getItemImage(item)
+        return (
+          <button key={offer.id} data-auction-id={offer.id} type="button" onClick={() => onDetails(offer)}
+            className={`card card-elevated text-left overflow-hidden min-w-0 ${layout === 'list' ? 'flex items-center' : 'flex flex-col'}`}>
+            {image && <img src={image} alt="" loading="lazy" className={`object-contain bg-gray-950 ${layout === 'list' ? 'w-16 h-16 shrink-0' : IMG_H[layout] + ' w-full'}`} />}
+            <span className="flex flex-col gap-2 p-3 min-w-0">
+              <strong className="text-sm text-white line-clamp-2">{item.title || '(Untitled)'}</strong>
+              <span className="flex items-center gap-2 flex-wrap">
+                <span className="text-white font-semibold tabular-nums">{listingPrice(offer)}</span>
+                <span className="text-xs font-medium text-bw-green">Fixed price</span>
+                <ConditionBadge condition={item.condition} />
+              </span>
+            </span>
+          </button>
+        )
+      })}
+    </div>
+  )
+}
+
 // ─── Browse ───────────────────────────────────────────────────────────────────
 
 export default function Browse() {
@@ -1173,6 +1230,7 @@ export default function Browse() {
   const LS_LOCATIONS     = `bw_browse_locations_${uid}`
   const LS_ENDED         = `bw_ended_auctions_${uid}`
   const LS_RECENTLY      = `bw_recently_viewed_${uid}`
+  const LS_VIEW          = `bw_browse_view_${uid}`
 
   const { get, post, put, del } = useApi()
 
@@ -1190,6 +1248,8 @@ export default function Browse() {
   const [debouncedSearch, setDebouncedSearch] = useState('')
   const [sortBy, setSortBy]             = useState('EndingSoonest')
   const [conditions, setConditions]     = useState([])
+  const [categories, setCategories]     = useState([])
+  const [availableCategories, setAvailableCategories] = useState([])
   const [quickFilters, setQuickFilters] = useState([])
   const [minPrice, setMinPrice]         = useState('')
   const [maxPrice, setMaxPrice]         = useState('')
@@ -1212,13 +1272,23 @@ export default function Browse() {
   const scrollAnchorRef = useRef(null) // { id, distFromTop } captured before removal
 
   // Layout
-  const [layout, setLayout] = useState('medium')  // 'small' | 'medium' | 'large' | 'list'
+  const [view, setView] = useState(() => {
+    try {
+      const saved = localStorage.getItem(LS_VIEW)
+      if (Object.hasOwn(BROWSE_VIEWS, saved)) return saved
+    } catch {}
+    return 'grid'
+  })
+  const [gridSize, setGridSize] = useState('medium')
 
   // Mobile sidebar toggle (Feature 17)
   const [sidebarOpen, setSidebarOpen] = useState(false)
 
-  // Tab: TABS.LIVE | TABS.ENDED | TABS.RECENT
   const [activeTab, setActiveTab] = useState(TABS.LIVE)
+  const buyNowMode = activeTab === TABS.BUY_NOW
+  const browsingCatalog = activeTab === TABS.LIVE || buyNowMode
+  const catalogSort = buyNowMode && sortBy === 'MostBids' ? 'EndingSoonest' : sortBy
+  const layout = view === 'list' ? 'list' : gridSize
 
   // Bulk selection (Feature 7)
   const [selected, setSelected]       = useState(new Set())
@@ -1264,6 +1334,7 @@ export default function Browse() {
   // Watchlist
   const [watchlist, setWatchlist] = useState(new Set())
   const [watchlistItems, setWatchlistItems] = useState([])
+  const [watchedDetails, setWatchedDetails] = useState(null)
 
   // Load watchlist on mount
   useEffect(() => {
@@ -1294,8 +1365,8 @@ export default function Browse() {
       })
   }, [watchlistItems])
 
-  const watchedMode = quickFilters.includes('Watched')
-  const snipedMode = quickFilters.includes('Sniped')
+  const watchedMode = !buyNowMode && quickFilters.includes('Watched')
+  const snipedMode = !buyNowMode && quickFilters.includes('Sniped')
 
   const effectiveWatchlist = useMemo(() => {
     const keys = new Set(watchlist)
@@ -1443,7 +1514,7 @@ export default function Browse() {
     if (paramLoginId && paramLoginId !== loginId) setLoginId(paramLoginId)
 
     // Prefer cached data (instant); fall back to a stub so the modal fetches via API
-    const fromLive = liveItems.find(a => a.id === openId)
+    const fromLive = liveItems.find(a => !a.offerId && a.id === openId)
     if (fromLive) { setDetailTarget(fromLive); setSearchParams({}, { replace: true }); return }
     const fromWatched = watchedCacheItems.find(a => a.id === openId || a.handle === openId)
     if (fromWatched) { setDetailTarget(fromWatched); setSearchParams({}, { replace: true }); return }
@@ -1527,7 +1598,7 @@ export default function Browse() {
     if (!items.length) return
     const now = Date.now()
     const cutoff = now - ENDED_TTL
-    const newlyEnded = items.filter(a => a.endDate && new Date(a.endDate).getTime() <= now)
+    const newlyEnded = items.filter(a => !a.offerId && a.endDate && new Date(a.endDate).getTime() <= now)
     if (!newlyEnded.length) return
     setEndedCache(prev => {
       const existingIds = new Set(prev.map(e => e.auction.id))
@@ -1552,21 +1623,30 @@ export default function Browse() {
     search_after:       cursor.searchAfter || null,
     search_id:          cursor.searchId || null,
     cursor:             cursor.cursor || null,
-    sort_by:            sortBy,
+    sort_by:            catalogSort,
     search:             apiQuery,  // quotes stripped; phrase filtering is client-side
     conditions,
-    auction_filter:     upstreamAuctionFilter,
+    categories,
+    auction_filter:     buyNowMode ? null : upstreamAuctionFilter,
     watching:           watchedMode,
+    buy_now:            buyNowMode,
     store_location_ids: selectedLocations,
     min_retail_price:   minPrice ? parseFloat(minPrice) : null,
     max_retail_price:   maxPrice ? parseFloat(maxPrice) : null,
-  }), [loginId, sortBy, apiQuery, conditions, upstreamAuctionFilter, watchedMode, selectedLocations, minPrice, maxPrice])
+  }), [loginId, catalogSort, apiQuery, conditions, categories, upstreamAuctionFilter, watchedMode, buyNowMode, selectedLocations, minPrice, maxPrice])
 
   // Apply quick filters + exact phrase filter client-side
   const filteredItems = useMemo(() => {
-    let result = items
-    if (watchedMode) result = appendUniqueAuctions(result, watchedCacheItems)
-    if (snipedMode) result = appendUniqueAuctions(result, snipedAuctionItems)
+    let result = items.filter(a => Boolean(a.offerId) === buyNowMode)
+    if (watchedMode) {
+      const details = watchedDetails?.loginId === loginId ? watchedDetails.byKey : null
+      const refresh = a => details ? mappedAuctionValue(details, a) || a : a
+      const saved = watchedCacheItems.map(refresh).filter(a => !categories.length || categoryMatches(a, categories))
+      result = appendUniqueAuctions(uniqueAuctions(result.map(refresh)), saved)
+    }
+    if (snipedMode) {
+      result = appendUniqueAuctions(result, snipedAuctionItems.filter(a => !categories.length || categoryMatches(a, categories)))
+    }
     // Enforce quoted phrases: title must contain each phrase as a substring
     if (exactPhrases.length) {
       result = result.filter(a => {
@@ -1578,7 +1658,7 @@ export default function Browse() {
       result = result.filter(a => conditions.includes(a.item?.condition))
     }
     if (selectedLocations.length) {
-      result = result.filter(a => selectedLocations.includes(a.storeLocation?.id))
+      result = result.filter(a => selectedLocations.includes(a.storeLocation?.id || a.storeLocationId))
     }
     if (minPrice) {
       const min = parseFloat(minPrice)
@@ -1588,19 +1668,22 @@ export default function Browse() {
       const max = parseFloat(maxPrice)
       result = result.filter(a => (a.item?.price ?? 0) <= max)
     }
-    if (!quickFilters.length) return result
+    if (buyNowMode || !quickFilters.length) return result
     return result.filter(a =>
       quickFilters.every(f => {
         const fn = QUICK_FILTER_FNS[f]
         return fn ? fn(a, snipesMap, effectiveWatchlist) : true
       })
     )
-  }, [items, watchedMode, watchedCacheItems, snipedMode, snipedAuctionItems, quickFilters, snipesMap, effectiveWatchlist, exactPhrases, conditions, selectedLocations, minPrice, maxPrice])
+  }, [items, buyNowMode, watchedMode, watchedCacheItems, watchedDetails, loginId, snipedMode, snipedAuctionItems, quickFilters, snipesMap, effectiveWatchlist, exactPhrases, conditions, categories, selectedLocations, minPrice, maxPrice])
 
   // ── Maintain stable live list with scroll preservation on item removal ────
   useEffect(() => {
     const now = Date.now()
-    const newLive = filteredItems.filter(a => !a.endDate || new Date(a.endDate).getTime() > now)
+    const newLive = filteredItems.filter(a => {
+      const end = a.offerId ? a.endsAt : a.endDate
+      return !end || new Date(end).getTime() > now
+    })
 
     setLiveItems(prev => {
       // Detect removed items
@@ -1660,6 +1743,9 @@ export default function Browse() {
       const data = await res.json()
       if (request !== searchRequestRef.current) return
       setResults({ items: uniqueAuctions(data.items || []), watching: watchedMode })
+      if (Array.isArray(data.categories) && data.categories.length) {
+        setAvailableCategories(prev => [...new Set([...prev, ...data.categories])].sort((a, b) => a.localeCompare(b)))
+      }
       searchCursorRef.current = auctionSearchCursor(data)
       setHasMore(hasMoreAuctionResults(data, 1))
     } catch (error) {
@@ -1671,9 +1757,48 @@ export default function Browse() {
 
   useEffect(() => { fetchAuctions() }, [fetchAuctions])
 
+  // Local watches are snapshots, not BuyWander watches. Refresh their live data
+  // independently so one unavailable auction does not block the watched list.
+  useEffect(() => {
+    setWatchedDetails(null)
+    if (!watchedMode || !loginId || loading || activeTab !== TABS.LIVE) return undefined
+
+    let cancelled = false
+    let nextIndex = 0
+    const byKey = new Map()
+    async function worker() {
+      while (!cancelled && nextIndex < watchedCacheItems.length) {
+        const saved = watchedCacheItems[nextIndex++]
+        const auctionId = auctionIdentity(saved)
+        if (!auctionId) continue
+        try {
+          const response = await get(`/auctions/${encodeURIComponent(auctionId)}?login_id=${encodeURIComponent(loginId)}`)
+          if (!response.ok) continue
+          const detail = await response.json()
+          if (cancelled) return
+          const auction = {
+            ...saved,
+            ...detail,
+            item: { ...saved.item, ...detail.item },
+            isWatchedCache: false,
+          }
+          for (const key of [...auctionIdentityKeys(saved), ...auctionIdentityKeys(auction)]) {
+            byKey.set(key, auction)
+          }
+          setWatchedDetails({ loginId, byKey: new Map(byKey) })
+        } catch {
+          // Keep the saved snapshot visibly marked as cached on fetch failure.
+        }
+      }
+    }
+    const workerCount = Math.min(4, watchedCacheItems.length)
+    Promise.all(Array.from({ length: workerCount }, () => worker()))
+    return () => { cancelled = true }
+  }, [activeTab, get, loginId, loading, watchedMode, watchedCacheItems, items])
+
   // ── Load next page, append items (triggered by scroll sentinel) ───────────
   const loadMore = useCallback(async () => {
-    if (!hasMore || loading || loadingMore) return
+    if (!browsingCatalog || !hasMore || loading || loadingMore) return
     const nextPage = pageRef.current + 1
     const cursor = searchCursorRef.current
     const request = searchRequestRef.current
@@ -1696,7 +1821,7 @@ export default function Browse() {
     } finally {
       if (request === searchRequestRef.current) setLoadingMore(false)
     }
-  }, [watchedMode, hasMore, loading, loadingMore, buildBody, post])
+  }, [browsingCatalog, watchedMode, hasMore, loading, loadingMore, buildBody, post])
 
   // ── IntersectionObserver on sentinel div ──────────────────────────────────
   const loadMoreRef = useRef(loadMore)
@@ -1725,10 +1850,10 @@ export default function Browse() {
   useEffect(() => {
     autoLoadCountRef.current = 0
     if (capReached) setCapReached(false)
-  }, [quickFilters, conditions, sortBy, search, selectedLocations])
+  }, [quickFilters, conditions, categories, buyNowMode, sortBy, search, selectedLocations])
 
   useEffect(() => {
-    if (!hasMore || loading || loadingMore) return
+    if (!browsingCatalog || !hasMore || loading || loadingMore) return
     if (autoLoadCountRef.current >= 10) {
       setCapReached(true)
       return // cap consecutive auto-loads
@@ -1742,13 +1867,27 @@ export default function Browse() {
       autoLoadCountRef.current += 1
       loadMoreRef.current()
     }
-  }, [watchedMode, filteredItems.length, hasMore, loading, loadingMore])
+  }, [browsingCatalog, watchedMode, filteredItems.length, hasMore, loading, loadingMore])
 
   // ── Helpers ────────────────────────────────────────────────────────────────
   function toggleCondition(cond) {
     setConditions(prev =>
       prev.includes(cond) ? prev.filter(c => c !== cond) : [...prev, cond]
     )
+  }
+
+  function toggleCategory(category) {
+    setCategories(prev => prev.includes(category) ? prev.filter(c => c !== category) : [...prev, category])
+  }
+
+  function selectView(next) {
+    setView(next)
+    try { localStorage.setItem(LS_VIEW, next) } catch {}
+  }
+
+  function openListing(listing) {
+    setDetailTarget(listing)
+    if (!listing.offerId) recordView(listing)
   }
 
   function toggleQuickFilter(val) {
@@ -1767,7 +1906,7 @@ export default function Browse() {
 
   function handleSearch(e) {
     e.preventDefault()
-    if (activeTab === TABS.LIVE) fetchAuctions()
+    if (browsingCatalog) fetchAuctions()
     // on ended tab the search state is already used to filter endedCache in render
   }
 
@@ -1815,6 +1954,9 @@ export default function Browse() {
     }
   }, [loginId, post])
 
+  const catalogItems = liveItems.filter(item => Boolean(item.offerId) === buyNowMode)
+  const shelfVisible = browsingCatalog && view === 'shelf'
+
   // ── Render ─────────────────────────────────────────────────────────────────
   return (
     <div className="flex h-full">
@@ -1842,8 +1984,7 @@ export default function Browse() {
           </select>
         </div>
 
-        {/* Quick filters */}
-        <div>
+        {!buyNowMode && <div>
           <div className="block text-xs text-gray-400 mb-1.5 uppercase tracking-wide">Quick Filters</div>
           <div className="flex flex-col gap-1">
             {QUICK_FILTERS.map(({ value, label }) => (
@@ -1861,7 +2002,23 @@ export default function Browse() {
               </button>
             ))}
           </div>
-        </div>
+        </div>}
+
+        {!shelfVisible && browsingCatalog && (
+          <fieldset className="min-w-0">
+            <legend className="text-xs text-gray-400 mb-1.5 uppercase tracking-wide">Categories</legend>
+            <div className="flex flex-col gap-1 max-h-48 overflow-y-auto">
+              {availableCategories.map(category => (
+                <label key={category} className="flex items-start gap-2 text-xs text-gray-300">
+                  <input type="checkbox" className="accent-bw-blue shrink-0" checked={categories.includes(category)}
+                    onChange={() => toggleCategory(category)} />
+                  {category}
+                </label>
+              ))}
+              {!availableCategories.length && <p className="text-xs text-gray-400">No categories available.</p>}
+            </div>
+          </fieldset>
+        )}
 
         {/* Condition */}
         <div>
@@ -1928,10 +2085,11 @@ export default function Browse() {
         </div>
 
         {/* Clear all */}
-        {(conditions.length > 0 || quickFilters.length > 0 || selectedLocations.length > 0 || minPrice || maxPrice) && (
+        {(conditions.length > 0 || categories.length > 0 || quickFilters.length > 0 || selectedLocations.length > 0 || minPrice || maxPrice) && (
           <button
             onClick={() => {
               setConditions([])
+              setCategories([])
               setQuickFilters([])
               setSelectedLocs([])
               setMinPrice('')
@@ -1966,17 +2124,17 @@ export default function Browse() {
           <label htmlFor="browse-sort" className="sr-only">Sort auctions</label>
           <select
             id="browse-sort"
-            value={sortBy}
+            value={catalogSort}
             onChange={e => setSortBy(e.target.value)}
             className="bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-bw-blue"
           >
-            {SORTS.map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
+            {SORTS.filter(s => !buyNowMode || s.value !== 'MostBids').map(s => <option key={s.value} value={s.value}>{s.label}</option>)}
           </select>
           <form onSubmit={handleSearch} className="flex gap-2 flex-1">
             <div className="relative flex-1 min-w-0">
               <input
-                type="text" placeholder='Search auctions… (use "quotes" for exact phrase)'
-                aria-label="Search auctions"
+                type="text" placeholder={buyNowMode ? 'Search Buy It Now offers…' : 'Search auctions… (use "quotes" for exact phrase)'}
+                aria-label={buyNowMode ? 'Search Buy It Now offers' : 'Search auctions'}
                 value={search} onChange={e => setSearch(e.target.value)}
                 className="w-full bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-bw-blue"
               />
@@ -1994,24 +2152,20 @@ export default function Browse() {
           {snipeSuccess && (
             <span role="status" aria-live="polite" className="text-bw-green text-xs font-medium">{snipeSuccess}</span>
           )}
-          {/* Layout toggle */}
-          <div className="flex rounded overflow-hidden border border-gray-700 shrink-0 text-sm" aria-label="Layout options">
-            {[
-              { value: 'small',  label: 'S', title: 'Small grid'  },
-              { value: 'medium', label: 'M', title: 'Medium grid' },
-              { value: 'large',  label: 'L', title: 'Large grid'  },
-              { value: 'list',   label: '☰', title: 'List view'   },
-            ].map(opt => (
-              <button
-                key={opt.value}
-                onClick={() => setLayout(opt.value)}
-                title={opt.title}
-                aria-label={opt.title}
-                aria-pressed={layout === opt.value}
-                className={`px-2.5 py-1.5 transition-colors ${layout === opt.value ? 'bg-bw-blue text-white' : 'bg-gray-800 text-gray-400 hover:bg-gray-700'}`}
-              >{opt.label}</button>
-            ))}
-          </div>
+          {browsingCatalog && (
+            <select aria-label="Browse view" value={view} onChange={e => selectView(e.target.value)}
+              className="bg-gray-800 border border-gray-700 rounded px-3 py-1.5 text-sm">
+              {Object.entries(BROWSE_VIEWS).map(([value, label]) => <option key={value} value={value}>{label}</option>)}
+            </select>
+          )}
+          {(view === 'grid' || view === 'shelf') && (
+            <select aria-label="Grid size" value={gridSize} onChange={e => setGridSize(e.target.value)}
+              className="bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm">
+              <option value="small">Small</option>
+              <option value="medium">Medium</option>
+              <option value="large">Large</option>
+            </select>
+          )}
           {/* Refresh */}
           <button
             onClick={() => fetchAuctions()}
@@ -2023,16 +2177,18 @@ export default function Browse() {
 
         {/* Live / Ended / Recent tabs */}
         {(() => {
-          const liveCount   = liveItems.length
           const endedCount  = endedCache.length
           const recentCount = recentlyViewed.length
           const tabCls = active => `px-3 py-1.5 text-xs font-medium border-b-2 transition-colors mr-1 ${
             active ? 'text-white border-bw-blue' : 'text-gray-500 border-transparent hover:text-gray-300'
           }`
           return (
-            <div role="tablist" aria-label="Auction lists" className="flex items-center gap-0 px-5 pt-3 border-b border-gray-800">
+            <div role="tablist" aria-label="Catalog lists" className="flex items-center flex-wrap gap-0 px-3 sm:px-5 pt-3 border-b border-gray-800">
               <button role="tab" aria-selected={activeTab === TABS.LIVE} onClick={() => setActiveTab(TABS.LIVE)} className={tabCls(activeTab === TABS.LIVE)}>
-                Live {!loading && <span className="text-gray-500 ml-1">({liveCount})</span>}
+                Live Auctions {activeTab === TABS.LIVE && !loading && <span className="text-gray-500 ml-1">({catalogItems.length})</span>}
+              </button>
+              <button role="tab" aria-selected={buyNowMode} onClick={() => setActiveTab(TABS.BUY_NOW)} className={tabCls(buyNowMode)}>
+                Buy It Now {buyNowMode && !loading && <span className="text-gray-500 ml-1">({catalogItems.length})</span>}
               </button>
               <button role="tab" aria-selected={activeTab === TABS.ENDED} onClick={() => setActiveTab(TABS.ENDED)} className={tabCls(activeTab === TABS.ENDED)}>
                 Ended {endedCount > 0 && <span className="text-gray-500 ml-1">({endedCount})</span>}
@@ -2046,8 +2202,24 @@ export default function Browse() {
 
         {/* Results */}
         <div ref={scrollerRef} className="flex-1 overflow-y-auto p-5">
-          {activeTab === TABS.LIVE && searchError && (
+          {browsingCatalog && searchError && (
             <p role="alert" className="mb-4 text-sm text-bw-red">{searchError}</p>
+          )}
+          {shelfVisible && availableCategories.length > 0 && (
+            <section aria-label="Category shelf" className="mb-5">
+              <h2 className="text-sm font-semibold text-white mb-2">Browse by category</h2>
+              <div className="flex gap-2 overflow-x-auto pb-2">
+                <button type="button" onClick={() => setCategories([])} aria-pressed={!categories.length}
+                  className={`btn shrink-0 ${categories.length ? 'btn-secondary' : 'btn-primary'}`}>All categories</button>
+                {availableCategories.map(category => (
+                  <button key={category} type="button" onClick={() => toggleCategory(category)}
+                    aria-pressed={categories.includes(category)}
+                    className={`btn shrink-0 max-w-48 whitespace-normal text-left ${categories.includes(category) ? 'btn-primary' : 'btn-secondary'}`}>
+                    {category}
+                  </button>
+                ))}
+              </div>
+            </section>
           )}
           {activeTab === TABS.RECENT ? (
             /* ── Recently viewed tab (Feature 10) ────────────────────────── */
@@ -2241,16 +2413,21 @@ export default function Browse() {
             )
           ) : loading ? (
             <div className="flex items-center justify-center h-40">
-              <p className="text-gray-400 text-sm">Loading auctions…</p>
+              <p className="text-gray-400 text-sm">{buyNowMode ? 'Loading Buy It Now offers…' : 'Loading auctions…'}</p>
             </div>
-          ) : liveItems.length === 0 ? (
+          ) : catalogItems.length === 0 ? (
             <div className="flex items-center justify-center h-40">
-              <p className="text-gray-500 text-sm">No auctions found. Try adjusting your filters.</p>
+              <p className="text-gray-500 text-sm">{buyNowMode ? 'No Buy It Now offers found. Try adjusting your filters.' : 'No auctions found. Try adjusting your filters.'}</p>
             </div>
+          ) : view === 'split' ? (
+            <SplitListings key={`${loginId}:${activeTab}`} items={catalogItems} loginId={loginId}
+              selected={selected} onSelect={toggleSelect} onDetails={openListing} />
+          ) : buyNowMode ? (
+            <OfferCards offers={catalogItems} layout={layout} onDetails={openListing} />
           ) : layout !== 'list' ? (
             /* ── Grid layout (small / medium / large) ────────────────────── */
             <div className={GRID_COLS[layout]}>
-              {liveItems.map(auction => {
+              {catalogItems.map(auction => {
                 const item     = auction.item || {}
                 const wb       = auction.winningBid || {}
                 const endDate  = auction.endDate
@@ -2313,6 +2490,9 @@ export default function Browse() {
                           <div className="text-base font-bold text-white tabular-nums leading-none">
                             {bidAmt ? `$${bidAmt.toFixed(2)}` : '—'}
                           </div>
+                          {auction.isWatchedCache && (
+                            <div className="text-xs text-bw-yellow mt-0.5">Saved bid</div>
+                          )}
                           {retail > 0 && offPct != null && (
                             <div className="text-xs text-bw-green mt-0.5">{offPct}% off retail</div>
                           )}
@@ -2378,7 +2558,7 @@ export default function Browse() {
                   </tr>
                 </thead>
                 <tbody>
-                  {liveItems.map((auction, idx) => {
+                  {catalogItems.map((auction, idx) => {
                     const item     = auction.item || {}
                     const wb       = auction.winningBid || {}
                     const endDate  = auction.endDate
@@ -2444,6 +2624,9 @@ export default function Browse() {
                             {bidAmt ? `$${bidAmt.toFixed(2)}` : '—'}
                             <BidCountBadge count={bidCount} />
                           </span>
+                          {auction.isWatchedCache && (
+                            <span className="block text-xs text-bw-yellow font-normal">Saved bid</span>
+                          )}
                         </td>
                         {/* Retail */}
                         <td className="px-3 py-1.5 text-right font-mono text-gray-400 whitespace-nowrap">
@@ -2501,7 +2684,20 @@ export default function Browse() {
       </div>
 
       {/* ── Auction detail modal (click on card) ─────────────────────────── */}
-      {detailTarget && (
+      {detailTarget?.offerId && (
+        <div className="fixed inset-0 bg-black/70 flex items-center justify-center z-50 p-4"
+          onClick={e => { if (e.target === e.currentTarget) setDetailTarget(null) }}>
+          <DialogPanel labelledBy="offer-preview-title" onClose={() => setDetailTarget(null)}
+            className="card w-full max-w-lg max-h-[90dvh] overflow-y-auto p-4">
+            <div className="flex justify-between items-center mb-3">
+              <h2 id="offer-preview-title" className="text-base font-semibold text-white">Buy It Now</h2>
+              <button type="button" className="btn btn-ghost" onClick={() => setDetailTarget(null)}>Close</button>
+            </div>
+            <ListingPreview key={detailTarget.id} listing={detailTarget} />
+          </DialogPanel>
+        </div>
+      )}
+      {detailTarget && !detailTarget.offerId && (
         <AuctionDetailModal
           auction={detailTarget}
           loginId={loginId}
@@ -2547,9 +2743,9 @@ export default function Browse() {
       )}
 
       {/* ── Bulk snipe modal (Feature 7) ──────────────────────────────────── */}
-      {bulkSnipeOpen && (
+      {bulkSnipeOpen && activeTab === TABS.LIVE && (
         <BulkSnipeModal
-          auctions={liveItems.filter(a => selected.has(a.id))}
+          auctions={catalogItems.filter(a => selected.has(a.id))}
           logins={logins}
           defaultSnipeSec={defaultSec}
           onClose={() => { setBulkSnipeOpen(false); setSelected(new Set()) }}
@@ -2558,7 +2754,7 @@ export default function Browse() {
       )}
 
       {/* ── Bulk action bar (Feature 7) — sticky when items are selected ─── */}
-      {selected.size > 0 && (
+      {selected.size > 0 && activeTab === TABS.LIVE && (
         <div className="fixed bottom-0 left-0 right-0 bg-gray-900/95 backdrop-blur border-t border-gray-700 px-5 py-3 flex items-center gap-3 z-20 shadow-2xl">
           <span className="text-sm text-gray-300 font-medium">{selected.size} selected</span>
           <button

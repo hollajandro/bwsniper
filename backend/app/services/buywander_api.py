@@ -275,6 +275,7 @@ def fetch_active_auctions(
     categories: list | None = None,
     auction_filter: str | None = None,
     watching: bool = False,
+    buy_now: bool = False,
     customer_id: str = "",
     store_location_ids: list | None = None,
     min_retail_price: float | None = None,
@@ -310,13 +311,15 @@ def fetch_active_auctions(
         "additionalCategories": [],
     }
     if not watching:
-        payload["includeBuyNow"] = False
+        payload["includeBuyNow"] = buy_now
         payload["cursor"] = cursor
     if auction_filter:
         payload["filter"] = auction_filter
     if watching:
         payload["filter"] = "Watching"
         payload["customerId"] = customer_id
+    elif buy_now:
+        payload["filter"] = "BuyNow"
     if search_after is not None:
         payload["searchAfter"] = search_after
     if search_id:
@@ -350,7 +353,7 @@ def fetch_active_auctions(
             timeout=15,
         )
         if r.ok:
-            return _normalise_search_response(r.json())
+            return _normalise_search_response(r.json(), buy_now=buy_now)
     if not r.ok:
         body = r.text[:300].strip()
         log.error(
@@ -361,21 +364,44 @@ def fetch_active_auctions(
             payload,
         )
         raise _requests.HTTPError(f"{r.status_code} {r.reason} — {body}", response=r)
-    return _normalise_search_response(r.json())
+    return _normalise_search_response(r.json(), buy_now=buy_now)
 
 
-def _normalise_search_response(data: dict) -> dict:
-    """Keep mixed catalog results compatible with auction-only consumers."""
+def _normalise_search_response(data: dict, *, buy_now: bool = False) -> dict:
+    """Keep offers separate from auctions, even when upstream returns both."""
     if "items" not in data:
         return data
-    auctions = []
+    items = []
     for entry in data.get("items") or []:
-        if "auction" in entry:
+        if buy_now:
+            offer = entry.get("buyNow")
+            if offer and offer.get("offerId"):
+                items.append({**offer, "id": offer["offerId"]})
+        elif "auction" in entry:
             if entry["auction"] is not None:
-                auctions.append(entry["auction"])
-        elif entry.get("id"):
-            auctions.append(entry)
-    result = {**data, "items": auctions}
+                items.append(entry["auction"])
+        elif (
+            entry.get("id")
+            and entry.get("type") != "BuyNow"
+            and not entry.get("offerId")
+        ):
+            items.append(entry)
+    result = {**data, "items": items}
+    aggregations = data.get("aggregations") or []
+    if (
+        isinstance(aggregations, list)
+        and aggregations
+        and isinstance(aggregations[0], dict)
+    ):
+        buckets = (
+            (aggregations[0].get("_aggregations") or {}).get("product_category_count")
+            or {}
+        ).get("buckets") or []
+        result["categories"] = [
+            bucket["key"]
+            for bucket in buckets
+            if isinstance(bucket.get("key"), str) and 0 < len(bucket["key"]) <= 120
+        ]
     if "cursor" in data:
         result["hasNextPage"] = bool(data["cursor"])
     return result

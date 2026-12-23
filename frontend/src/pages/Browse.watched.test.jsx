@@ -1,4 +1,4 @@
-import { act, fireEvent, render, screen, waitFor } from '@testing-library/react'
+import { act, fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { MemoryRouter } from 'react-router-dom'
 import Browse from './Browse'
@@ -20,7 +20,7 @@ function auction(id, title) {
   return { id, item: { title }, endDate: new Date(Date.now() + 86400000).toISOString() }
 }
 
-const saved = auction('saved-1', 'Locally watched item')
+const saved = { ...auction('saved-1', 'Locally watched item'), winningBid: { amount: 2 } }
 const catalog = auction('catalog-1', 'Unwatched catalog item')
 
 function renderBrowse() {
@@ -34,6 +34,7 @@ beforeEach(() => {
     if (path === '/watchlist') return response([{ id: 'watch-1', auction_id: saved.id, snapshot: saved }])
     if (path === '/settings') return response({})
     if (path.startsWith('/snipes?') || path.startsWith('/auctions/locations/list?')) return response([])
+    if (path.startsWith('/auctions/saved-1?')) return response({ ...saved, winningBid: { amount: 12.5 } })
     throw new Error(`Unexpected request: ${path}`)
   })
   vi.stubGlobal('IntersectionObserver', class {
@@ -43,6 +44,129 @@ beforeEach(() => {
 })
 
 describe('Watched quick filter', () => {
+  it('refreshes locally watched bids on load and when Refresh is clicked', async () => {
+    let currentBid = 12.5
+    const originalGet = api.get.getMockImplementation()
+    api.get.mockImplementation(path => path.startsWith('/auctions/saved-1?')
+      ? Promise.resolve(response({ ...saved, winningBid: { amount: currentBid } }))
+      : originalGet(path))
+    api.post.mockImplementation(async (_path, body) => response({
+      items: body.watching ? [] : [catalog], hasNextPage: false,
+    }))
+    renderBrowse()
+    await screen.findByText(catalog.item.title)
+    expect(api.get.mock.calls.some(([path]) => path.startsWith('/auctions/saved-1?'))).toBe(false)
+
+    fireEvent.click(screen.getByRole('button', { name: 'Watched', exact: true }))
+
+    await screen.findByText('$12.50')
+    expect(screen.queryByText('$2.00')).toBeNull()
+    currentBid = 18
+    fireEvent.click(screen.getByTitle('Refresh auctions'))
+
+    await screen.findByText('$18.00')
+    expect(screen.queryByText('$12.50')).toBeNull()
+  })
+
+  it('preserves saved images but replaces stale bid fields, including no winning bid', async () => {
+    const originalGet = api.get.getMockImplementation()
+    api.get.mockImplementation(path => {
+      if (path === '/watchlist') return Promise.resolve(response([{
+        id: 'watch-1', auction_id: saved.id,
+        snapshot: { ...saved, item: { ...saved.item, imageUrl: 'https://example.com/saved.jpg' } },
+      }]))
+      if (path.startsWith('/auctions/saved-1?')) return Promise.resolve(response({
+        id: saved.id, winningBid: null, bidCount: 0,
+      }))
+      return originalGet(path)
+    })
+    api.post.mockImplementation(async (_path, body) => response({
+      items: body.watching ? [] : [catalog], hasNextPage: false,
+    }))
+    renderBrowse()
+    await screen.findByText(catalog.item.title)
+    fireEvent.click(screen.getByRole('button', { name: 'Watched', exact: true }))
+
+    const title = await screen.findByText(saved.item.title)
+    const card = title.closest('[data-auction-id]')
+    await waitFor(() => expect(within(card).queryByText('$2.00')).toBeNull())
+    expect(within(card).getByRole('img').getAttribute('src')).toBe('https://example.com/saved.jpg')
+    expect(within(card).queryByText('Saved bid')).toBeNull()
+  })
+
+  it('labels a saved bid when its live detail request fails', async () => {
+    const originalGet = api.get.getMockImplementation()
+    api.get.mockImplementation(path => path.startsWith('/auctions/saved-1?')
+      ? Promise.resolve(response({}, false)) : originalGet(path))
+    api.post.mockImplementation(async (_path, body) => response({
+      items: body.watching ? [] : [catalog], hasNextPage: false,
+    }))
+    renderBrowse()
+    await screen.findByText(catalog.item.title)
+    fireEvent.click(screen.getByRole('button', { name: 'Watched', exact: true }))
+
+    await screen.findByText('Saved bid')
+    expect(screen.getByText('$2.00')).toBeTruthy()
+  })
+
+  it('deduplicates a saved handle and upstream UUID after hydrating current details', async () => {
+    const cached = { ...saved, id: 'saved-handle', handle: 'saved-handle' }
+    const fresh = { ...cached, id: 'upstream-uuid', winningBid: { amount: 24 } }
+    const originalGet = api.get.getMockImplementation()
+    api.get.mockImplementation(path => {
+      if (path === '/watchlist') return Promise.resolve(response([{
+        id: 'watch-1', handle: cached.handle, snapshot: cached,
+      }]))
+      if (path.startsWith('/auctions/saved-handle?')) return Promise.resolve(response(fresh))
+      return originalGet(path)
+    })
+    api.post.mockImplementation(async (_path, body) => response({
+      items: body.watching ? [{ ...fresh, winningBid: { amount: 20 } }] : [catalog],
+      hasNextPage: false,
+    }))
+    renderBrowse()
+    await screen.findByText(catalog.item.title)
+    fireEvent.click(screen.getByRole('button', { name: 'Watched', exact: true }))
+
+    await screen.findByText('$24.00')
+    expect(screen.getAllByText(saved.item.title)).toHaveLength(1)
+    expect(screen.queryByText('$2.00')).toBeNull()
+    expect(screen.queryByText('$20.00')).toBeNull()
+  })
+
+  it('ignores late detail responses from the previous account', async () => {
+    let finishOldDetails
+    const oldDetails = new Promise(resolve => { finishOldDetails = resolve })
+    const originalGet = api.get.getMockImplementation()
+    api.get.mockImplementation(path => {
+      if (path === '/logins') return Promise.resolve(response([
+        { id: 'login-1', display_name: 'First account' },
+        { id: 'login-2', display_name: 'Second account' },
+      ]))
+      if (path.startsWith('/auctions/saved-1?')) return path.includes('login_id=login-1')
+        ? oldDetails : Promise.resolve(response({ ...saved, winningBid: { amount: 31 } }))
+      return originalGet(path)
+    })
+    api.post.mockImplementation(async (_path, body) => response({
+      items: body.watching ? [] : [catalog], hasNextPage: false,
+    }))
+    renderBrowse()
+    await screen.findByText(catalog.item.title)
+    fireEvent.click(screen.getByRole('button', { name: 'Watched', exact: true }))
+    await waitFor(() => expect(api.get.mock.calls.some(([path]) =>
+      path === '/auctions/saved-1?login_id=login-1'
+    )).toBe(true))
+
+    fireEvent.change(screen.getByLabelText('Account'), { target: { value: 'login-2' } })
+    await screen.findByText('$31.00')
+    await act(async () => {
+      finishOldDetails(response({ ...saved, winningBid: { amount: 99 } }))
+    })
+
+    expect(screen.getByText('$31.00')).toBeTruthy()
+    expect(screen.queryByText('$99.00')).toBeNull()
+  })
+
   it('does not classify the catalog as watched when the watched request fails', async () => {
     api.post.mockImplementation(async (_path, body) => body.watching
       ? response({ detail: 'BuyWander session could not be refreshed.' }, false)

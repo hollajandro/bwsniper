@@ -5,10 +5,17 @@ backend/app/db/schemas.py — Pydantic models for request/response validation.
 from __future__ import annotations
 import json
 from datetime import datetime
-from typing import Optional
+from typing import Annotated, Optional
 from urllib.parse import urlparse
 
-from pydantic import BaseModel, EmailStr, Field, JsonValue, field_validator
+from pydantic import (
+    BaseModel,
+    EmailStr,
+    Field,
+    JsonValue,
+    field_validator,
+    model_validator,
+)
 
 
 # ─── Auth ─────────────────────────────────────────────────────────────────────
@@ -184,11 +191,21 @@ class AuctionSearchParams(BaseModel):
     sort_by: str = "EndingSoonest"
     search: str = Field(default="", max_length=500)
     conditions: list[str] = Field(default_factory=list)
+    categories: list[Annotated[str, Field(min_length=1, max_length=120)]] = Field(
+        default_factory=list, max_length=60
+    )
     auction_filter: Optional[str] = Field(default=None, max_length=50)
     watching: bool = False
+    buy_now: bool = False
     store_location_ids: list[str] = Field(default_factory=list)
     min_retail_price: Optional[float] = None
     max_retail_price: Optional[float] = None
+
+    @model_validator(mode="after")
+    def validate_listing_mode(self) -> AuctionSearchParams:
+        if self.buy_now and self.watching:
+            raise ValueError("Buy It Now and Watched cannot be combined.")
+        return self
 
     @field_validator("cursor")
     @classmethod

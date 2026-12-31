@@ -285,8 +285,8 @@ describe('Admin remote redundancy UI', () => {
       expect(api.patch).toHaveBeenCalledWith('/admin/users/user-2', {
         remote_agent_id: 'agent-1',
       })
+      expect(within(userRow).getByRole('combobox').value).toBe('agent-1')
     })
-    expect(within(userRow).getByRole('combobox').value).toBe('agent-1')
   })
 
   it('blocks enabling redundancy when no remote agent is selected', async () => {

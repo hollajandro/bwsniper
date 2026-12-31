@@ -333,7 +333,8 @@ export default function Settings() {
         <div className="bg-gray-800 rounded p-4 mb-3">
           <p className="text-sm font-medium mb-1">Keyword watches</p>
           <p className="text-xs text-gray-500 mb-3">
-            Get notified when a new auction is listed that matches any of these keywords (checked every 5 min).
+            Get one digest every 10 minutes when new auctions match these keywords. Listings already live when
+            the digest starts are not included, and each listing is sent only once per channel.
           </p>
           {!logins.some(login => login.is_active) && (
             <p className="text-xs text-bw-yellow mb-2">Connect an active BuyWander account to scan for keyword matches.</p>

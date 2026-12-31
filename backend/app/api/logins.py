@@ -12,6 +12,7 @@ from ..db.models import User, BuyWanderLogin
 from ..db.schemas import BWLoginCreate, BWLoginResponse, BWLoginUpdate
 from ..dependencies import get_current_user
 from ..utils.crypto import encrypt
+from ..services.worker_pool import pool
 from ..services.buywander_api import (
     create_bw_session,
     bw_login,
@@ -146,6 +147,8 @@ def update_login(
             )
 
     db.commit()
+    if req.is_active is False:
+        pool.stop_login(login_id)
     db.refresh(login)
     return login
 
@@ -164,6 +167,7 @@ def delete_login(
     )
     if not login:
         raise HTTPException(status_code=404, detail="Login not found.")
+    pool.stop_login(login_id)
     db.delete(login)
     db.commit()
     return {"success": True}

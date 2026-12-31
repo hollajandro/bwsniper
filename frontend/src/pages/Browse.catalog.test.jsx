@@ -53,6 +53,44 @@ beforeEach(() => {
 })
 
 describe('Browse catalog layouts', () => {
+  it('does not render a previous category after the new search fails', async () => {
+    api.post.mockImplementation(async (_path, body) => body.categories.includes('Tools')
+      ? response({ detail: 'Upstream unavailable' }, 502)
+      : response({ items: [camera], categories: ['Electronics', 'Tools'], cursor: null }))
+    renderBrowse()
+    await screen.findByText(camera.item.title)
+    fireEvent.click(screen.getByRole('checkbox', { name: 'Tools', exact: true }))
+    expect((await screen.findByRole('alert')).textContent).toContain('Upstream unavailable')
+    expect(screen.queryByText(camera.item.title)).toBeNull()
+  })
+
+  it('lets Space activate the bulk checkbox rather than its listing card', async () => {
+    renderBrowse()
+    await screen.findByText(camera.item.title)
+    const checkbox = screen.getByRole('checkbox', { name: 'Select Auction camera' })
+    checkbox.focus()
+    expect(fireEvent.keyDown(checkbox, { key: ' ' })).toBe(true)
+    expect(screen.queryByRole('dialog')).toBeNull()
+  })
+
+  it('returns to the listing when Escape closes the nested snipe dialog', async () => {
+    renderBrowse()
+    await screen.findByText(camera.item.title)
+    fireEvent.click(screen.getByRole('button', { name: 'View auction details for Auction camera' }))
+    const dialog = screen.getByRole('dialog')
+    await within(dialog).findByText('Missing lens cap')
+    const snipe = within(dialog).getByRole('button', { name: 'Snipe This' })
+    snipe.focus()
+    fireEvent.click(snipe)
+    expect(screen.getAllByRole('dialog')).toHaveLength(2)
+    fireEvent.keyDown(document.activeElement, { key: 'Escape' })
+    expect(screen.getAllByRole('dialog')).toEqual([dialog])
+    expect(document.body.style.overflow).toBe('hidden')
+    expect(document.activeElement).toBe(snipe)
+    fireEvent.keyDown(snipe, { key: 'Escape' })
+    expect(document.body.style.overflow).toBe('')
+  })
+
   it('applies categories in the shelf and preserves the choice across views and reloads', async () => {
     const page = renderBrowse()
     await screen.findByText(camera.item.title)

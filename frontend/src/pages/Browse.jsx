@@ -421,10 +421,6 @@ function AuctionDetailModal({ auction, loginId, logins, defaultSnipeSec, priceCa
 
   useEffect(() => {
     const handler = e => {
-      if (e.key === 'Escape') {
-        if (lightboxOpen) setLightboxOpen(false)
-        else onClose()
-      }
       if (lightboxOpen) {
         const imgs = getAllImgs(item)
         if (e.key === 'ArrowLeft') setSelectedImg(i => (i - 1 + imgs.length) % imgs.length)
@@ -433,7 +429,7 @@ function AuctionDetailModal({ auction, loginId, logins, defaultSnipeSec, priceCa
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [onClose, lightboxOpen, item])
+  }, [lightboxOpen, item])
   const wb       = detail?.winningBid || auction.winningBid || {}
   const bidAmt   = wb.amount || 0
   const retail   = item.price || 0
@@ -463,7 +459,7 @@ function AuctionDetailModal({ auction, loginId, logins, defaultSnipeSec, priceCa
       className="fixed inset-0 bg-black/70 flex items-end justify-center z-50 p-0 sm:items-center sm:p-4"
       onClick={e => { if (e.target === overlayRef.current) onClose() }}
     >
-      <DialogPanel labelledBy="auction-detail-title" onClose={onClose} className="bg-gray-900 border border-gray-700 rounded-t-xl sm:rounded-xl w-full max-w-2xl max-h-[100dvh] sm:max-h-[90vh] flex flex-col shadow-2xl">
+      <DialogPanel labelledBy="auction-detail-title" onClose={lightboxOpen ? () => setLightboxOpen(false) : onClose} className="bg-gray-900 border border-gray-700 rounded-t-xl sm:rounded-xl w-full max-w-2xl max-h-[100dvh] sm:max-h-[90vh] flex flex-col shadow-2xl">
 
         {/* Header */}
         <div className="flex items-start justify-between p-4 sm:p-5 border-b border-gray-800 gap-3">
@@ -895,12 +891,6 @@ function SnipeModal({ auction, logins, defaultSnipeSec, onClose, onSubmit }) {
   const [error, setError]               = useState('')
   const overlayRef = useRef(null)
 
-  useEffect(() => {
-    const handler = (e) => { if (e.key === 'Escape') onClose() }
-    window.addEventListener('keydown', handler)
-    return () => window.removeEventListener('keydown', handler)
-  }, [onClose])
-
   async function handleSubmit(e) {
     e.preventDefault()
     setError('')
@@ -1255,7 +1245,7 @@ export default function Browse() {
   const [maxPrice, setMaxPrice]         = useState('')
 
   // Results
-  const [{ items, watching: resultsAreWatched }, setResults] = useState({ items: [], watching: false })
+  const [{ items, query: resultsQuery }, setResults] = useState({ items: [], query: null })
   const [searchError, setSearchError] = useState('')
   const [loading, setLoading]       = useState(false)
   const [loadingMore, setLoadingMore] = useState(false)
@@ -1335,6 +1325,7 @@ export default function Browse() {
   const [watchlist, setWatchlist] = useState(new Set())
   const [watchlistItems, setWatchlistItems] = useState([])
   const [watchedDetails, setWatchedDetails] = useState(null)
+  const [watchedRefresh, setWatchedRefresh] = useState(0)
 
   // Load watchlist on mount
   useEffect(() => {
@@ -1367,16 +1358,6 @@ export default function Browse() {
 
   const watchedMode = !buyNowMode && quickFilters.includes('Watched')
   const snipedMode = !buyNowMode && quickFilters.includes('Sniped')
-
-  const effectiveWatchlist = useMemo(() => {
-    const keys = new Set(watchlist)
-    if (resultsAreWatched) {
-      for (const auction of items) {
-        for (const key of auctionIdentityKeys(auction)) keys.add(key)
-      }
-    }
-    return keys
-  }, [items, resultsAreWatched, watchlist])
 
   // Snipes
   const [snipes, setSnipes] = useState([])
@@ -1635,13 +1616,22 @@ export default function Browse() {
     max_retail_price:   maxPrice ? parseFloat(maxPrice) : null,
   }), [loginId, catalogSort, apiQuery, conditions, categories, upstreamAuctionFilter, watchedMode, buyNowMode, selectedLocations, minPrice, maxPrice])
 
+  const query = useMemo(() => JSON.stringify(buildBody(1)), [buildBody])
+
   // Apply quick filters + exact phrase filter client-side
   const filteredItems = useMemo(() => {
-    let result = items.filter(a => Boolean(a.offerId) === buyNowMode)
+    let result = resultsQuery === query ? items.filter(a => Boolean(a.offerId) === buyNowMode) : []
+    const effectiveWatchlist = new Set(watchlist)
     if (watchedMode) {
+      for (const auction of result) {
+        for (const key of auctionIdentityKeys(auction)) effectiveWatchlist.add(key)
+      }
       const details = watchedDetails?.loginId === loginId ? watchedDetails.byKey : null
       const refresh = a => details ? mappedAuctionValue(details, a) || a : a
       const saved = watchedCacheItems.map(refresh).filter(a => !categories.length || categoryMatches(a, categories))
+      for (const auction of saved) {
+        for (const key of auctionIdentityKeys(auction)) effectiveWatchlist.add(key)
+      }
       result = appendUniqueAuctions(uniqueAuctions(result.map(refresh)), saved)
     }
     if (snipedMode) {
@@ -1675,7 +1665,7 @@ export default function Browse() {
         return fn ? fn(a, snipesMap, effectiveWatchlist) : true
       })
     )
-  }, [items, buyNowMode, watchedMode, watchedCacheItems, watchedDetails, loginId, snipedMode, snipedAuctionItems, quickFilters, snipesMap, effectiveWatchlist, exactPhrases, conditions, categories, selectedLocations, minPrice, maxPrice])
+  }, [items, resultsQuery, query, buyNowMode, watchedMode, watchlist, watchedCacheItems, watchedDetails, loginId, snipedMode, snipedAuctionItems, quickFilters, snipesMap, exactPhrases, conditions, categories, selectedLocations, minPrice, maxPrice])
 
   // ── Maintain stable live list with scroll preservation on item removal ────
   useEffect(() => {
@@ -1742,7 +1732,7 @@ export default function Browse() {
       }
       const data = await res.json()
       if (request !== searchRequestRef.current) return
-      setResults({ items: uniqueAuctions(data.items || []), watching: watchedMode })
+      setResults({ items: uniqueAuctions(data.items || []), query })
       if (Array.isArray(data.categories) && data.categories.length) {
         setAvailableCategories(prev => [...new Set([...prev, ...data.categories])].sort((a, b) => a.localeCompare(b)))
       }
@@ -1751,9 +1741,12 @@ export default function Browse() {
     } catch (error) {
       if (request === searchRequestRef.current) setSearchError(error.message || 'Failed to load auctions.')
     } finally {
-      if (request === searchRequestRef.current) setLoading(false)
+      if (request === searchRequestRef.current) {
+        setLoading(false)
+        if (watchedMode) setWatchedRefresh(n => n + 1)
+      }
     }
-  }, [loginId, watchedMode, buildBody, post])
+  }, [loginId, watchedMode, buildBody, post, query])
 
   useEffect(() => { fetchAuctions() }, [fetchAuctions])
 
@@ -1763,19 +1756,19 @@ export default function Browse() {
     setWatchedDetails(null)
     if (!watchedMode || !loginId || loading || activeTab !== TABS.LIVE) return undefined
 
-    let cancelled = false
+    const controller = new AbortController()
     let nextIndex = 0
     const byKey = new Map()
     async function worker() {
-      while (!cancelled && nextIndex < watchedCacheItems.length) {
+      while (!controller.signal.aborted && nextIndex < watchedCacheItems.length) {
         const saved = watchedCacheItems[nextIndex++]
         const auctionId = auctionIdentity(saved)
         if (!auctionId) continue
         try {
-          const response = await get(`/auctions/${encodeURIComponent(auctionId)}?login_id=${encodeURIComponent(loginId)}`)
+          const response = await get(`/auctions/${encodeURIComponent(auctionId)}?login_id=${encodeURIComponent(loginId)}`, { signal: controller.signal })
           if (!response.ok) continue
           const detail = await response.json()
-          if (cancelled) return
+          if (controller.signal.aborted) return
           const auction = {
             ...saved,
             ...detail,
@@ -1793,12 +1786,12 @@ export default function Browse() {
     }
     const workerCount = Math.min(4, watchedCacheItems.length)
     Promise.all(Array.from({ length: workerCount }, () => worker()))
-    return () => { cancelled = true }
-  }, [activeTab, get, loginId, loading, watchedMode, watchedCacheItems, items])
+    return () => controller.abort()
+  }, [activeTab, get, loginId, loading, watchedMode, watchedCacheItems, watchedRefresh])
 
   // ── Load next page, append items (triggered by scroll sentinel) ───────────
   const loadMore = useCallback(async () => {
-    if (!browsingCatalog || !hasMore || loading || loadingMore) return
+    if (!browsingCatalog || resultsQuery !== query || !hasMore || loading || loadingMore) return
     const nextPage = pageRef.current + 1
     const cursor = searchCursorRef.current
     const request = searchRequestRef.current
@@ -1812,7 +1805,7 @@ export default function Browse() {
       }
       const data = await res.json()
       if (request !== searchRequestRef.current) return
-      setResults(prev => ({ items: appendUniqueAuctions(prev.items, data.items || []), watching: watchedMode }))
+      setResults(prev => ({ ...prev, items: appendUniqueAuctions(prev.items, data.items || []) }))
       pageRef.current = nextPage
       searchCursorRef.current = auctionSearchCursor(data)
       setHasMore(hasMoreAuctionResults(data, nextPage))
@@ -1821,7 +1814,7 @@ export default function Browse() {
     } finally {
       if (request === searchRequestRef.current) setLoadingMore(false)
     }
-  }, [browsingCatalog, watchedMode, hasMore, loading, loadingMore, buildBody, post])
+  }, [browsingCatalog, resultsQuery, query, hasMore, loading, loadingMore, buildBody, post])
 
   // ── IntersectionObserver on sentinel div ──────────────────────────────────
   const loadMoreRef = useRef(loadMore)

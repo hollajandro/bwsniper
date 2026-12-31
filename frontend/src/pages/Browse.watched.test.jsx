@@ -44,6 +44,28 @@ beforeEach(() => {
 })
 
 describe('Watched quick filter', () => {
+  it('does not refetch local watches when appending another upstream page', async () => {
+    let finishPage
+    const page = new Promise(resolve => { finishPage = resolve })
+    api.post.mockImplementation(async (_path, body) => {
+      if (!body.watching) return response({ items: [catalog], hasNextPage: false })
+      if (body.page > 1) return page
+      return response({ items: [auction('upstream-first', 'First watched page')], hasNextPage: true })
+    })
+    renderBrowse()
+    await screen.findByText(catalog.item.title)
+    fireEvent.click(screen.getByRole('button', { name: 'Watched', exact: true }))
+    await screen.findByText('$12.50')
+    await waitFor(() => expect(api.post.mock.calls.some(([, body]) => body.watching && body.page === 2)).toBe(true))
+    const detailCalls = () => api.get.mock.calls.filter(([path]) => path.startsWith('/auctions/saved-1?')).length
+    const before = detailCalls()
+    await act(async () => finishPage(response({
+      items: [auction('upstream-second', 'Second watched page')], hasNextPage: false,
+    })))
+    expect(screen.getByText('Second watched page')).toBeTruthy()
+    expect(detailCalls()).toBe(before)
+  })
+
   it('refreshes locally watched bids on load and when Refresh is clicked', async () => {
     let currentBid = 12.5
     const originalGet = api.get.getMockImplementation()

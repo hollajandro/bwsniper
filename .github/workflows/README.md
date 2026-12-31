@@ -75,7 +75,6 @@ All images are automatically scanned with [Trivy](https://github.com/aquasecurit
 | `FERNET_KEY` | ⚠️ | Encryption key for stored credentials (auto-generated if not set, but should be persisted) |
 | `CORS_ORIGINS` | ✅ | Comma-separated list of allowed origins |
 | `DATABASE_URL` | ❌ | Database URL (default: SQLite in `/backend/data`) |
-| `WEB_CONCURRENCY` | ❌ | Number of Uvicorn workers (default: 2) |
 | `SERPER_API_KEY` | ❌ | Serper.dev API key for price comparison |
 
 ## Manual Build & Push

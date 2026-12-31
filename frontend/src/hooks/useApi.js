@@ -81,7 +81,7 @@ export async function apiFetch(path, options = {}) {
 }
 
 export function useApi() {
-  const get   = useCallback((path) => apiFetch(path), [])
+  const get   = useCallback((path, options) => apiFetch(path, options), [])
   const post  = useCallback((path, body) =>
     apiFetch(path, { method: 'POST',   body: JSON.stringify(body) }), [])
   const put   = useCallback((path, body) =>

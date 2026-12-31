@@ -26,6 +26,5 @@ USER app
 
 EXPOSE 8000
 
-# Two uvicorn workers is a safe default for a container on a typical host.
-# Set WEB_CONCURRENCY env var to override (e.g. WEB_CONCURRENCY=4).
-CMD ["sh", "-c", "uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers ${WEB_CONCURRENCY:-2}"]
+# Auction workers are process-local. Run only one backend process.
+CMD ["uvicorn", "app.main:app", "--host", "0.0.0.0", "--port", "8000", "--workers", "1"]

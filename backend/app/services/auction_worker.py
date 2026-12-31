@@ -48,6 +48,7 @@ class AuctionWorker(threading.Thread):
         max_bid_exceeded_notified: bool = False,
         bw_email: str | None = None,
         encrypted_password: str | None = None,
+        bid_placed: bool = False,
     ):
         super().__init__(daemon=True)
         self.snipe_id = snipe_id
@@ -62,6 +63,8 @@ class AuctionWorker(threading.Thread):
         self._bw_email = bw_email
         self._encrypted_pw = encrypted_password
         self._stop_event = threading.Event()
+        self._bid_lock = threading.Lock()
+        self._bid_placed = bid_placed
         # bid_amount and snipe_seconds can be updated live from the HTTP
         # request thread via snipe_service.update_snipe().  Protect with a
         # lock so the worker thread always reads a consistent pair.
@@ -93,6 +96,31 @@ class AuctionWorker(threading.Thread):
 
     def stop(self):
         self._stop_event.set()
+
+    def wait_for_bid(self):
+        """Wait for a bid already admitted before stop; it cannot be recalled."""
+        with self._bid_lock:
+            pass
+
+    def _submit_if_active(self, auction_uuid: str, amount: float) -> dict | None:
+        with self._bid_lock:
+            if self._stop_event.is_set():
+                return None
+            with self._db() as db:
+                eligible = (
+                    db.query(Snipe.id)
+                    .join(BuyWanderLogin)
+                    .filter(
+                        Snipe.id == self.snipe_id,
+                        Snipe.status.in_(SnipeStatus.active()),
+                        Snipe.bid_placed.is_(False),
+                        BuyWanderLogin.is_active.is_(True),
+                    )
+                    .first()
+                )
+            if not eligible or self._stop_event.is_set():
+                return None
+            return place_bid(self.bw_session, auction_uuid, self.customer_id, amount)
 
     # ── Helpers ──────────────────────────────────────────────────────────────
 
@@ -137,13 +165,18 @@ class AuctionWorker(threading.Thread):
         """Persist snipe field updates to the database."""
         db = self._db()
         try:
-            snipe = db.query(Snipe).filter(Snipe.id == self.snipe_id).first()
-            if snipe:
-                for k, v in fields.items():
-                    setattr(snipe, k, v)
+            if self._apply_fields(db, fields):
                 db.commit()
         finally:
             db.close()
+
+    def _apply_fields(self, db: DBSession, fields: dict) -> bool:
+        # Apply the Deleted guard atomically; cancellation can race a status write.
+        return bool(
+            db.query(Snipe)
+            .filter(Snipe.id == self.snipe_id, Snipe.status != SnipeStatus.DELETED)
+            .update(fields, synchronize_session=False)
+        )
 
     def _log_event(
         self, message: str, event_type: str = "info", auction_id: str | None = None
@@ -202,10 +235,8 @@ class AuctionWorker(threading.Thread):
         """Batch DB updates + event logging into a single session."""
         db = self._db()
         try:
-            snipe = db.query(Snipe).filter(Snipe.id == self.snipe_id).first()
-            if snipe:
-                for k, v in fields.items():
-                    setattr(snipe, k, v)
+            if not self._apply_fields(db, fields):
+                return False
             if log_msg:
                 ev = EventLog(
                     login_id=self.login_id,
@@ -242,6 +273,7 @@ class AuctionWorker(threading.Thread):
                     "data": data,
                 },
             )
+        return True
 
     def _record_history(
         self, title: str, url: str, auction_uuid: str, final_price: float, my_bid: float
@@ -263,8 +295,11 @@ class AuctionWorker(threading.Thread):
         finally:
             db.close()
 
-    def _emit_snipe_fired(self, title: str, log_message: str) -> None:
-        self._update_and_broadcast(
+    def _emit_snipe_fired(
+        self, title: str, log_message: str, amount: float | None = None
+    ) -> None:
+        amount = self.bid_amount if amount is None else amount
+        updated = self._update_and_broadcast(
             fields={
                 "bid_placed": True,
                 "status": SnipeStatus.SNIPED,
@@ -273,16 +308,16 @@ class AuctionWorker(threading.Thread):
             log_msg=log_message,
             log_type="bid",
             status=SnipeStatus.SNIPED,
-            ws_extra={"bid_amount": self.bid_amount},
+            ws_extra={"bid_amount": amount},
         )
-        if self.ws_manager:
+        if updated and self.ws_manager:
             self.ws_manager.broadcast_to_user(
                 self.user_id,
                 {
                     "type": "snipe.fired",
                     "data": {
                         "snipe_id": self.snipe_id,
-                        "bid_amount": self.bid_amount,
+                        "bid_amount": amount,
                         "title": title,
                     },
                 },
@@ -293,6 +328,7 @@ class AuctionWorker(threading.Thread):
         auction_uuid: str,
         title: str,
         detail: str,
+        amount: float | None = None,
     ) -> bool:
         """
         Re-fetch the auction after a bid error to see whether our bid still landed.
@@ -302,17 +338,67 @@ class AuctionWorker(threading.Thread):
         except Exception:
             return False
 
-        if not auction_shows_bid_applied(auction, self.customer_id, self.bid_amount):
+        checked_amount = self.bid_amount if amount is None else amount
+        if not auction_shows_bid_applied(auction, self.customer_id, checked_amount):
             return False
 
         self._emit_snipe_fired(
             title,
             (
-                f"Bid confirmed after follow-up fetch: ${self.bid_amount:.2f} "
+                f"Bid confirmed after follow-up fetch: ${checked_amount:.2f} "
                 f"on {title[:30]} ({detail[:80]})"
             ),
+            amount=amount,
         )
         return True
+
+    def _fire_bid(self, auction_uuid: str, title: str, amount: float) -> bool:
+        try:
+            try:
+                result = self._submit_if_active(auction_uuid, amount)
+            except _requests.HTTPError as ex:
+                if (
+                    ex.response is None
+                    or ex.response.status_code != 401
+                    or self._stop_event.is_set()
+                    or not self._reauthenticate()
+                ):
+                    raise
+                # Only a definitive authentication rejection is safe to retry.
+                result = self._submit_if_active(auction_uuid, amount)
+        except _requests.RequestException as ex:
+            if self._stop_event.is_set():
+                return False
+            status_code = ex.response.status_code if ex.response is not None else None
+            uncertain = status_code is None or status_code >= 500
+            detail = extract_http_error_detail(ex)
+            if self._confirm_bid_submission_from_follow_up(
+                auction_uuid, title, detail, amount
+            ):
+                return True
+            error = (
+                "Bid outcome unknown. Check BuyWander before retrying."
+                if uncertain
+                else detail[:200]
+            )
+        else:
+            if result is None:
+                return False
+            if not result.get("requiresCardAuth"):
+                self._emit_snipe_fired(
+                    title, f"Bid submitted: ${amount:.2f} on {title[:30]}", amount
+                )
+                return True
+            error = "Card auth required"
+
+        self._update_and_broadcast(
+            fields={"status": SnipeStatus.ERROR, "error_msg": error},
+            log_msg=f"Bid stopped: {error}",
+            log_type="error",
+            status=SnipeStatus.ERROR,
+            ws_extra={"error_msg": error},
+        )
+        return False
 
     # ── Main loop ────────────────────────────────────────────────────────────
 
@@ -355,6 +441,9 @@ class AuctionWorker(threading.Thread):
             )
             return
 
+        if self._stop_event.is_set():
+            return
+
         item = auction.get("item") or {}
         title = item.get("title", self.handle)
         auction_uuid = auction.get("id", self.handle)
@@ -362,16 +451,18 @@ class AuctionWorker(threading.Thread):
         end_time = parse_dt(end_str) if end_str else None
         url = auction_url(auction)
 
+        bid_placed = self._bid_placed
+        watch_status = SnipeStatus.SNIPED if bid_placed else SnipeStatus.WATCHING
         self._update_and_broadcast(
             fields={
-                "status": SnipeStatus.WATCHING,
+                "status": watch_status,
                 "title": title,
                 "auction_uuid": auction_uuid,
                 "end_time": end_time,
             },
             log_msg=f"Watching: {title[:45]}",
             log_type="info",
-            status=SnipeStatus.WATCHING,
+            status=watch_status,
             ws_extra={
                 "title": title,
                 "auction_uuid": auction_uuid,
@@ -380,7 +471,6 @@ class AuctionWorker(threading.Thread):
         )
 
         seen_bids = set()
-        bid_placed = False
 
         # ── Poll loop ───────────────────────────────────────────────────────
         while not self._stop_event.is_set():
@@ -410,6 +500,9 @@ class AuctionWorker(threading.Thread):
                 self._log_event(f"{ex}", "error")
                 self._stop_event.wait(30)
                 continue
+
+            if self._stop_event.is_set():
+                return
 
             wb = auction.get("winningBid")
             cur_bid = wb["amount"] if wb else 0.0
@@ -446,7 +539,7 @@ class AuctionWorker(threading.Thread):
                     else None,
                     "is_me": is_me,
                 },
-                status=SnipeStatus.WATCHING,
+                status=SnipeStatus.SNIPED if bid_placed else SnipeStatus.WATCHING,
                 ws_extra={
                     "current_bid": cur_bid,
                     "winner_handle": winner_h,
@@ -520,131 +613,15 @@ class AuctionWorker(threading.Thread):
 
             # ── Fire snipe ──────────────────────────────────────────────────
             self._notify_if_bid_limit_exceeded(title, cur_bid, is_me)
-
+            amount = self.bid_amount
             if not bid_placed and secs_left <= self.snipe_seconds:
-                if cur_bid > self.bid_amount:
+                if cur_bid > amount:
                     self._stop_event.wait(0.5)
                     continue
-
-                self._log_event(
-                    f"SNIPING {title[:28]}: ${self.bid_amount:.2f} "
-                    f"({secs_left:.1f}s left)",
-                    "bid",
-                )
-
-                try:
-                    result = place_bid(
-                        self.bw_session, auction_uuid, self.customer_id, self.bid_amount
-                    )
-
-                    if result.get("requiresCardAuth"):
-                        self._update_and_broadcast(
-                            fields={
-                                "status": SnipeStatus.ERROR,
-                                "error_msg": "Card auth required",
-                            },
-                            log_msg="Card auth required — open browser",
-                            log_type="error",
-                            status=SnipeStatus.ERROR,
-                            ws_extra={"error_msg": "Card auth required"},
-                        )
-                        return
-
-                    bid_placed = True
-                    self._emit_snipe_fired(
-                        title,
-                        f"Bid submitted: ${self.bid_amount:.2f} on {title[:30]}",
-                    )
-                    self._stop_event.wait(2)
-
-                except _requests.HTTPError as ex:
-                    if ex.response is not None and ex.response.status_code == 401:
-                        self._log_event(
-                            "Session expired during bid — re-authenticating…", "info"
-                        )
-                        if self._reauthenticate():
-                            try:
-                                result = place_bid(
-                                    self.bw_session,
-                                    auction_uuid,
-                                    self.customer_id,
-                                    self.bid_amount,
-                                )
-                                if result.get("requiresCardAuth"):
-                                    self._update_and_broadcast(
-                                        fields={
-                                            "status": SnipeStatus.ERROR,
-                                            "error_msg": "Card auth required",
-                                        },
-                                        log_msg="Card auth required — open browser",
-                                        log_type="error",
-                                        status=SnipeStatus.ERROR,
-                                        ws_extra={"error_msg": "Card auth required"},
-                                    )
-                                    return
-                                bid_placed = True
-                                self._emit_snipe_fired(
-                                    title,
-                                    (
-                                        "Bid submitted (after re-auth): "
-                                        f"${self.bid_amount:.2f} on {title[:30]}"
-                                    ),
-                                )
-                                self._stop_event.wait(2)
-                            except Exception as retry_ex:
-                                detail = extract_http_error_detail(retry_ex)
-                                if self._confirm_bid_submission_from_follow_up(
-                                    auction_uuid,
-                                    title,
-                                    detail,
-                                ):
-                                    bid_placed = True
-                                    self._stop_event.wait(2)
-                                    continue
-                                self._update_and_broadcast(
-                                    fields={
-                                        "status": SnipeStatus.ERROR,
-                                        "error_msg": detail[:200],
-                                    },
-                                    log_msg=f"Bid retry failed: {detail}",
-                                    log_type="error",
-                                    status=SnipeStatus.ERROR,
-                                    ws_extra={"error_msg": detail[:200]},
-                                )
-                                return
-                        else:
-                            self._update_and_broadcast(
-                                fields={
-                                    "status": SnipeStatus.ERROR,
-                                    "error_msg": "Session expired — re-auth failed",
-                                },
-                                log_msg="Bid failed: session expired and could not re-authenticate",
-                                log_type="error",
-                                status=SnipeStatus.ERROR,
-                                ws_extra={"error_msg": "Session expired"},
-                            )
-                            return
-                    else:
-                        detail = extract_http_error_detail(ex)
-                        if self._confirm_bid_submission_from_follow_up(
-                            auction_uuid,
-                            title,
-                            detail,
-                        ):
-                            bid_placed = True
-                            self._stop_event.wait(2)
-                            continue
-                        self._update_and_broadcast(
-                            fields={
-                                "status": SnipeStatus.ERROR,
-                                "error_msg": str(detail)[:200],
-                            },
-                            log_msg=f"Bid failed: {detail}",
-                            log_type="error",
-                            status=SnipeStatus.ERROR,
-                            ws_extra={"error_msg": str(detail)[:200]},
-                        )
-                        return
+                if not self._fire_bid(auction_uuid, title, amount):
+                    return
+                bid_placed = True
+                self._stop_event.wait(2)
                 continue
 
             if secs_left <= self.snipe_seconds + 5:

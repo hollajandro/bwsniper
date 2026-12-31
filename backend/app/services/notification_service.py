@@ -11,7 +11,7 @@ Extracted from the original bw/notifications.py.
 import logging
 import smtplib
 import ssl
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor
 from email.mime.text import MIMEText
 from ipaddress import ip_address
 from socket import getaddrinfo
@@ -89,11 +89,13 @@ def notify_max_bid_exceeded(
     _dispatch(cfg, subject, body, log_fn)
 
 
-def notify_keyword_match(cfg: dict, keyword: str, title: str, cur_bid: float, url: str):
+def notify_keyword_match(
+    cfg: dict, keyword: str, title: str, cur_bid: float, url: str
+) -> list[Future[bool]]:
     """Keyword watch: a new auction matching a keyword was found."""
     subject = f"New auction: {keyword}"
     body = f'Keyword: "{keyword}"\nTitle: {title}\nCurrent bid: ${cur_bid:.2f}\n{url}'
-    _dispatch(cfg, subject, body)
+    return _dispatch(cfg, subject, body)
 
 
 def send_test(channel: str, ch_cfg: dict, subject: str, body: str):
@@ -120,7 +122,9 @@ _CHANNEL_MAP: Dict[str, Any] = {
 }
 
 
-def _dispatch(cfg: dict, subject: str, body: str, log_fn: Callable | None = None):
+def _dispatch(
+    cfg: dict, subject: str, body: str, log_fn: Callable | None = None
+) -> list[Future[bool]]:
     """Fire all enabled channels via the bounded thread pool.
 
     Credentials stored in cfg may be encrypted — decrypt them before use.
@@ -128,28 +132,30 @@ def _dispatch(cfg: dict, subject: str, body: str, log_fn: Callable | None = None
     # Decrypt any encrypted credential fields so senders receive plain text
     cfg = decrypt_notifications(cfg)
     notif = cfg.get("notifications", {})
+    deliveries = []
     for name, fn in _CHANNEL_MAP.items():
         ch_cfg = notif.get(name, {})
         if ch_cfg.get("enabled"):
-            _pool.submit(_safe_send, fn, ch_cfg, subject, body, log_fn, name)
+            deliveries.append(
+                _pool.submit(_safe_send, fn, ch_cfg, subject, body, log_fn, name)
+            )
+    return deliveries
 
 
-def _safe_send(fn, ch_cfg, subject, body, log_fn, name):
-    """Send a notification and queue for retry on failure."""
+def _safe_send(fn, ch_cfg, subject, body, log_fn, name) -> bool:
+    """Report whether the notification provider accepted the send."""
 
     try:
         fn(ch_cfg, subject, body)
         if log_fn:
             log_fn(f"Notification sent via {name}")
+        return True
     except Exception as ex:
         log.warning("Notification failed (%s): %s", name, ex)
         if log_fn:
             log_fn(f"Notification failed ({name}): {ex}")
 
-        # Queue for retry if we can get user_id from context
-        # For now, log the failure; full DLQ integration would require
-        # passing user_id through the call chain
-        log.info("Notification queued for retry (channel=%s)", name)
+        return False
 
 
 def _retry_queued_notifications():
@@ -239,16 +245,29 @@ def _validate_url(url: str, *, allow_private: bool = False) -> str:
 # ── Channel senders ──────────────────────────────────────────────────────────
 
 
+def _post_notification(url: str, **kwargs) -> None:
+    # Do not leak the credential in a Telegram URL or Gotify query string.
+    try:
+        response = requests.post(url, timeout=10, **kwargs)
+        response.raise_for_status()
+    except requests.RequestException as ex:
+        if ex.response is not None:
+            raise RuntimeError(
+                f"Notification provider returned HTTP {ex.response.status_code}"
+            ) from None
+        raise RuntimeError(
+            f"Notification request failed ({type(ex).__name__})"
+        ) from None
+
+
 def _send_telegram(cfg: dict, subject: str, body: str):
     token = cfg.get("bot_token", "")
     chat_id = cfg.get("chat_id", "")
     if not token or not chat_id:
-        return
-    text = f"*{subject}*\n{body}"
-    requests.post(
+        raise ValueError("Telegram requires a bot token and chat ID.")
+    _post_notification(
         f"https://api.telegram.org/bot{token}/sendMessage",
-        json={"chat_id": chat_id, "text": text, "parse_mode": "Markdown"},
-        timeout=10,
+        json={"chat_id": chat_id, "text": f"{subject}\n{body}"},
     )
 
 
@@ -257,11 +276,11 @@ def _send_smtp(cfg: dict, subject: str, body: str):
     port = _safe_int(cfg.get("port", 587), 587)
     username = cfg.get("username", "")
     password = cfg.get("password", "")
-    from_addr = cfg.get("from_addr", username)
+    from_addr = cfg.get("from_addr") or username
     to_addr = cfg.get("to_addr", "")
     use_tls = cfg.get("use_tls", True)
-    if not to_addr:
-        return
+    if not from_addr or not to_addr:
+        raise ValueError("SMTP requires a sender and recipient address.")
     msg = MIMEText(body)
     msg["Subject"] = subject
     msg["From"] = from_addr
@@ -286,11 +305,10 @@ def _send_pushover(cfg: dict, subject: str, body: str):
     user_key = cfg.get("user_key", "")
     app_token = cfg.get("app_token", "")
     if not user_key or not app_token:
-        return
-    requests.post(
+        raise ValueError("Pushover requires a user key and app token.")
+    _post_notification(
         "https://api.pushover.net/1/messages.json",
         data={"token": app_token, "user": user_key, "title": subject, "message": body},
-        timeout=10,
     )
 
 
@@ -299,13 +317,12 @@ def _send_gotify(cfg: dict, subject: str, body: str):
     token = cfg.get("token", "")
     priority = _safe_int(cfg.get("priority", 5), 5)
     if not url or not token:
-        return
+        raise ValueError("Gotify requires a URL and app token.")
     _validate_url(url)
-    requests.post(
+    _post_notification(
         f"{url}/message",
         params={"token": token},
         json={"title": subject, "message": body, "priority": priority},
-        timeout=10,
     )
 
 

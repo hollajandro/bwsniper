@@ -79,9 +79,6 @@ services:
       # Free tier: 2,500 searches/month — https://serper.dev
       SERPER_API_KEY: "${SERPER_API_KEY:-}"
 
-      # Number of Uvicorn worker processes (default 2).
-      WEB_CONCURRENCY: "${WEB_CONCURRENCY:-2}"
-
       # OpenTelemetry exporter endpoint (optional)
       OTEL_EXPORTER_ENDPOINT: "${OTEL_EXPORTER_ENDPOINT:-}"
 
@@ -116,7 +113,7 @@ services:
     command: >
       sh -c "chmod -R 775 /backend/data || true &&
              alembic upgrade head &&
-             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers $${WEB_CONCURRENCY:-2} --proxy-headers --forwarded-allow-ips=*"
+             uvicorn app.main:app --host 0.0.0.0 --port 8000 --workers 1 --proxy-headers --forwarded-allow-ips=*"
 
     networks:
       - bwsniper-network

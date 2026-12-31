@@ -39,8 +39,21 @@ class WorkerPool:
             worker = self._workers.pop(snipe_id, None)
         if worker:
             worker.stop()
+            worker.wait_for_bid()
             return True
         return False
+
+    def stop_login(self, login_id: str) -> None:
+        with self._lock:
+            workers = [
+                self._workers.pop(key)
+                for key, worker in list(self._workers.items())
+                if worker.login_id == login_id
+            ]
+        for worker in workers:
+            worker.stop()
+        for worker in workers:
+            worker.wait_for_bid()
 
     def get(self, snipe_id: str) -> Optional["AuctionWorker"]:
         with self._lock:

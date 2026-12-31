@@ -49,9 +49,10 @@ def search_auctions(
     db: Session = Depends(get_db),
 ):
     bw_session, login = _get_bw_session(db, user, params.login_id)
+    search = params.search.strip()
 
     def fetch():
-        return fetch_active_auctions(
+        result = fetch_active_auctions(
             bw_session,
             page=params.page,
             page_size=params.page_size,
@@ -59,7 +60,7 @@ def search_auctions(
             search_id=params.search_id,
             cursor=params.cursor,
             sort_by=params.sort_by,
-            search=params.search,
+            search=search,
             conditions=params.conditions or None,
             categories=params.categories or None,
             auction_filter=params.auction_filter,
@@ -70,6 +71,15 @@ def search_auctions(
             min_retail_price=params.min_retail_price,
             max_retail_price=params.max_retail_price,
         )
+        if search and result.get("isFallback") is True:
+            return {
+                "items": [],
+                "totalCount": 0,
+                "cursor": None,
+                "hasNextPage": False,
+                "isFallback": True,
+            }
+        return result
 
     try:
         try:

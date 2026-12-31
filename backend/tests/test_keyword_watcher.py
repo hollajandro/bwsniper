@@ -67,6 +67,32 @@ def test_keyword_scan_consumes_normalized_search_items_and_deduplicates(scan):
     assert scan.db.close.call_count == 2
 
 
+def test_keyword_scan_skips_fallback_results_without_marking_them_seen(scan):
+    scan.config["notifications"]["keyword_watches"] = ["ddr"]
+    scan.db.query().all()[0][1].config_json = json.dumps(scan.config)
+    ribbon = {
+        "id": "ribbon",
+        "item": {"title": "RRKTP 12Pcs Glitter Star Dots Brown Velvet Ribbon Bows"},
+    }
+    memory = {"id": "memory", "item": {"title": "32GB Memory Kit"}}
+    scan.lookup.side_effect = [
+        {"isFallback": True, "items": [ribbon, memory]},
+        {"isFallback": False, "items": [memory]},
+    ]
+
+    watcher._scan_once()
+    scan.notify.assert_not_called()
+
+    watcher._scan_once()
+    scan.notify.assert_called_once_with(
+        scan.config,
+        "ddr",
+        "32GB Memory Kit",
+        0,
+        "https://www.buywander.com/auctions?auctionId=memory",
+    )
+
+
 def test_keyword_scan_refreshes_an_expired_session(scan, monkeypatch):
     response = Response()
     response.status_code = 401

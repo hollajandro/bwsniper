@@ -51,6 +51,50 @@ def test_watched_search_refreshes_expired_session_and_retries_once(monkeypatch):
     assert fetch.call_args.kwargs["watching"] is True
 
 
+@pytest.mark.parametrize(
+    ("query", "is_fallback", "buy_now", "page", "refresh_first", "expect_empty"),
+    [
+        ("ddr", True, False, 1, False, True),
+        ("ddr", True, False, 2, True, True),
+        ("ddr", True, True, 1, False, True),
+        ("ddr", False, False, 1, False, False),
+        ("   ", True, False, 1, False, False),
+    ],
+)
+def test_browse_search_hides_only_fallback_pages_for_typed_queries(
+    monkeypatch, query, is_fallback, buy_now, page, refresh_first, expect_empty
+):
+    upstream = {
+        "items": [{"id": "listing-1"}],
+        "totalCount": 97,
+        "cursor": {"auctions": [123, "listing-1"]},
+        "hasNextPage": True,
+        "isFallback": is_fallback,
+    }
+    outcomes = [upstream_error(401), upstream] if refresh_first else [upstream]
+    _, _, fetch, _ = setup_search(monkeypatch, outcomes)
+
+    result = routes.search_auctions(
+        AuctionSearchParams(
+            login_id="login-1", search=query, buy_now=buy_now, page=page
+        ),
+        user=SimpleNamespace(id="user-1"),
+        db=SimpleNamespace(),
+    )
+
+    assert fetch.call_args.kwargs["search"] == query.strip()
+    if expect_empty:
+        assert result == {
+            "items": [],
+            "totalCount": 0,
+            "cursor": None,
+            "hasNextPage": False,
+            "isFallback": True,
+        }
+    else:
+        assert result == upstream
+
+
 @pytest.mark.parametrize("status", [400, 403, 500])
 def test_search_does_not_refresh_for_other_upstream_errors(monkeypatch, status):
     _, _, fetch, refresh = setup_search(monkeypatch, [upstream_error(status)])

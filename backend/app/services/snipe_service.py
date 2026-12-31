@@ -259,6 +259,7 @@ def restart_active_snipes(db: DBSession, ws_manager=None):
                 max_bid_exceeded_notified=snipe.max_bid_exceeded_notified,
                 bw_email=login.bw_email,
                 encrypted_password=login.encrypted_password,
+                bid_placed=snipe.bid_placed or snipe.status == SnipeStatus.SNIPED,
             )
             pool.spawn(snipe.id, worker)
         if batch_start + BATCH_SIZE < len(snipes):

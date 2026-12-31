@@ -44,6 +44,9 @@ export default function Settings() {
   const skipSaveRef = useRef(true) // skip auto-save on initial load
   const latestSettingsRef = useRef(null)
   const saveRequestSeqRef = useRef(0)
+  const savedVersionRef = useRef(null)
+  const saveQueueRef = useRef(Promise.resolve())
+  const saveKeywordsNow = useRef(false)
   const putRef = useRef(put)
   useEffect(() => { putRef.current = put }, [put])
   useEffect(() => { latestSettingsRef.current = settings }, [settings])
@@ -52,7 +55,11 @@ export default function Settings() {
   const load = useCallback(async () => {
     skipSaveRef.current = true
     const [sRes, lRes] = await Promise.all([get('/settings'), get('/logins')])
-    if (sRes.ok) setSettings(await sRes.json())
+    if (sRes.ok) {
+      const loaded = await sRes.json()
+      savedVersionRef.current = loaded.updated_at
+      setSettings(loaded)
+    }
     if (lRes.ok) {
       const loginsData = await lRes.json()
       setLogins(loginsData)
@@ -75,33 +82,37 @@ export default function Settings() {
     setSaveStatus('saving')
     const snapshot = settings
     const requestSeq = ++saveRequestSeqRef.current
-    const timer = setTimeout(async () => {
-      try {
-        const res = await putRef.current('/settings', {
-          defaults: snapshot.defaults,
-          notifications: snapshot.notifications,
-          serper_api_key: snapshot.serper_api_key,
-          version: snapshot.updated_at,
-        })
-        if (!res.ok) {
+    const save = () => {
+      // Serialize saves so immediate keyword edits and debounced settings edits
+      // use the version returned by the previous successful write.
+      saveQueueRef.current = saveQueueRef.current.then(async () => {
+        try {
+          const res = await putRef.current('/settings', {
+            defaults: snapshot.defaults,
+            notifications: snapshot.notifications,
+            serper_api_key: snapshot.serper_api_key,
+            version: savedVersionRef.current,
+          })
+          if (!res.ok) throw new Error('Settings save failed')
+          const updated = await res.json()
+          savedVersionRef.current = updated.updated_at
+          if (requestSeq !== saveRequestSeqRef.current || latestSettingsRef.current !== snapshot) return
+          skipSaveRef.current = true
+          setSettings(updated)
+          setSaveStatus('saved')
+        } catch {
           if (requestSeq === saveRequestSeqRef.current && latestSettingsRef.current === snapshot) {
             setSaveStatus('error')
           }
-          return
         }
-        const updated = await res.json()
-        if (requestSeq !== saveRequestSeqRef.current || latestSettingsRef.current !== snapshot) {
-          return
-        }
-        skipSaveRef.current = true
-        setSettings(updated)
-        setSaveStatus('saved')
-      } catch {
-        if (requestSeq === saveRequestSeqRef.current && latestSettingsRef.current === snapshot) {
-          setSaveStatus('error')
-        }
-      }
-    }, 800)
+      })
+    }
+    if (saveKeywordsNow.current) {
+      saveKeywordsNow.current = false
+      save()
+      return
+    }
+    const timer = setTimeout(save, 800)
     return () => clearTimeout(timer)
   }, [settings])
 
@@ -144,6 +155,7 @@ export default function Settings() {
   }
 
   function updateNotif(key, value) {
+    if (key === 'keyword_watches' || key === 'keyword_watch_locations') saveKeywordsNow.current = true
     setSettings(prev => ({ ...prev, notifications: { ...prev.notifications, [key]: value } }))
   }
 
@@ -323,6 +335,12 @@ export default function Settings() {
           <p className="text-xs text-gray-500 mb-3">
             Get notified when a new auction is listed that matches any of these keywords (checked every 5 min).
           </p>
+          {!logins.some(login => login.is_active) && (
+            <p className="text-xs text-bw-yellow mb-2">Connect an active BuyWander account to scan for keyword matches.</p>
+          )}
+          {!['telegram', 'smtp', 'pushover', 'gotify'].some(channel => notif[channel]?.enabled) && (
+            <p className="text-xs text-bw-yellow mb-2">Enable a notification channel below to receive keyword alerts.</p>
+          )}
           <div className="flex gap-2 mb-3">
             <input
               type="text"
@@ -393,7 +411,7 @@ export default function Settings() {
                     <button
                       type="button"
                       onClick={() => testChannel(ch)}
-                      disabled={testingChannel === ch}
+                      disabled={testingChannel === ch || saveStatus === 'saving'}
                       className="btn btn-ghost text-xs ml-auto"
                     >
                       {testingChannel === ch ? 'Sending…' : 'Test'}

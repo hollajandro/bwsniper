@@ -54,7 +54,6 @@ function HistoryDetailModal({ record, priceCache, onClose }) {
 
   useEffect(() => {
     const handler = e => {
-      if (e.key === 'Escape') { if (lightbox) setLightbox(false); else onClose() }
       if (lightbox) {
         const imgs = getAllImgs(detail?.item || {})
         if (e.key === 'ArrowLeft')  setImgIdx(i => (i - 1 + imgs.length) % imgs.length)
@@ -63,7 +62,7 @@ function HistoryDetailModal({ record, priceCache, onClose }) {
     }
     window.addEventListener('keydown', handler)
     return () => window.removeEventListener('keydown', handler)
-  }, [onClose, lightbox, detail])
+  }, [lightbox, detail])
 
   const item      = detail?.item || {}
   const imgs      = getAllImgs(item)
@@ -78,7 +77,7 @@ function HistoryDetailModal({ record, priceCache, onClose }) {
       className="fixed inset-0 bg-black/70 flex items-end justify-center z-50 p-0 sm:items-center sm:p-4"
       onClick={e => { if (e.target === overlayRef.current) onClose() }}
     >
-      <DialogPanel labelledBy="history-detail-title" onClose={onClose} className="card rounded-t-xl sm:rounded-xl w-full max-w-2xl max-h-[100dvh] sm:max-h-[90vh] flex flex-col">
+      <DialogPanel labelledBy="history-detail-title" onClose={lightbox ? () => setLightbox(false) : onClose} className="card rounded-t-xl sm:rounded-xl w-full max-w-2xl max-h-[100dvh] sm:max-h-[90vh] flex flex-col">
         {/* Header */}
         <div className="flex items-start justify-between p-4 sm:p-5 border-b border-gray-800 gap-3">
           <div className="flex-1 min-w-0">

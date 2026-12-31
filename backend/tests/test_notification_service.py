@@ -1,0 +1,31 @@
+from unittest.mock import Mock
+
+import pytest
+from requests import HTTPError, Response
+
+from app.services import notification_service as notifications
+
+
+def test_keyword_provider_rejection_is_reported_without_token(monkeypatch):
+    response = Response()
+    response.status_code = 400
+    response.url = "https://api.telegram.org/botfake-token/sendMessage"
+    post = Mock(return_value=response)
+    monkeypatch.setattr(notifications.requests, "post", post)
+
+    with pytest.raises(
+        RuntimeError, match=r"^Notification provider returned HTTP 400$"
+    ) as exc:
+        notifications.send_test(
+            "telegram", {"bot_token": "fake-token", "chat_id": "123"}, "Test", "Camera"
+        )
+    assert exc.value.__suppress_context__
+    assert isinstance(exc.value.__context__, HTTPError)
+    assert "parse_mode" not in post.call_args.kwargs["json"]
+
+
+def test_smtp_missing_recipient_is_not_reported_as_delivered():
+    with pytest.raises(ValueError, match="recipient"):
+        notifications.send_test(
+            "smtp", {"from_addr": "audit@example.invalid"}, "Test", "Camera"
+        )

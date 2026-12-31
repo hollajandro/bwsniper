@@ -158,7 +158,12 @@ def test_search_stops_when_current_api_returns_no_cursor():
     assert fetch_active_auctions(session)["hasNextPage"] is False
 
 
-def test_buy_now_search_keeps_only_offers_and_preserves_fixed_prices_and_facets():
+def test_buy_now_route_keeps_only_offers_and_preserves_fixed_prices_and_facets(
+    monkeypatch,
+):
+    from app.api import auctions as routes
+    from app.db.schemas import AuctionSearchParams
+
     cursor = {"version": 1, "searchType": "BuyNowOnly", "buyNow": [123, "offer-1"]}
     offer = {
         "offerId": "offer-1",
@@ -183,8 +188,17 @@ def test_buy_now_search_keeps_only_offers_and_preserves_fixed_prices_and_facets(
     }
     session = FakeSession([make_response(200, mixed), make_response(200, mixed)])
 
-    fixed = fetch_active_auctions(
-        session, buy_now=True, categories=["Electronics"], cursor=cursor
+    monkeypatch.setattr(
+        routes,
+        "_get_bw_session",
+        lambda *_: (session, SimpleNamespace(customer_id="customer-1")),
+    )
+    fixed = routes.search_auctions(
+        AuctionSearchParams(
+            login_id="l", buy_now=True, categories=["Electronics"], cursor=cursor
+        ),
+        user=SimpleNamespace(id="u"),
+        db=SimpleNamespace(),
     )
     auctions = fetch_active_auctions(session)
 

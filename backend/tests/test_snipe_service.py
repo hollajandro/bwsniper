@@ -22,6 +22,8 @@ def test_restart_active_snipes_attaches_notification_fn(monkeypatch):
         bid_amount=12.5,
         snipe_seconds=5,
         max_bid_exceeded_notified=False,
+        bid_placed=False,
+        status=snipe_service.SnipeStatus.WATCHING,
     )
 
     class FakeQuery:

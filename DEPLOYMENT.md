@@ -65,9 +65,6 @@ WEB_PORT=80
 # CORS origins (comma-separated)
 CORS_ORIGINS=http://localhost,https://yourdomain.com
 
-# Uvicorn workers (default: 2)
-WEB_CONCURRENCY=2
-
 # Log level
 LOG_LEVEL=INFO
 
@@ -252,8 +249,7 @@ docker compose up -d
 
 ### Scaling
 
-- Increase `WEB_CONCURRENCY` based on CPU cores (rule: 2× cores + 1)
-- For high availability, deploy multiple backend instances behind a load balancer
+- Run only one backend process and replica. Each process has its own auction-worker registry and would otherwise independently resume the same snipes.
 - Consider external managed PostgreSQL (RDS, Cloud SQL) for production
 
 ### Monitoring

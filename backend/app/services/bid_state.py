@@ -35,16 +35,15 @@ def auction_shows_bid_applied(
     response by inspecting the refreshed auction payload.
     """
     winning_bid = auction.get("winningBid") or {}
-    if winning_bid.get("customerId") == customer_id:
-        return True
-
-    my_max_raw = auction.get("customerMaxBid")
-    if my_max_raw is None:
-        return False
-
-    try:
-        my_max_bid = float(my_max_raw)
-    except (TypeError, ValueError):
-        return False
-
-    return my_max_bid + 1e-9 >= bid_amount
+    amounts = [auction.get("customerMaxBid")]
+    if customer_id and winning_bid.get("customerId") == customer_id:
+        amounts.append(winning_bid.get("amount"))
+    for raw_amount in amounts:
+        if raw_amount is None:
+            continue
+        try:
+            if float(raw_amount) + 1e-9 >= bid_amount:
+                return True
+        except (TypeError, ValueError):
+            continue
+    return False

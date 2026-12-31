@@ -5,13 +5,14 @@ These proxy through to the BuyWander API using a specific login's session.
 """
 
 import logging
+import time
 import requests
 from fastapi import APIRouter, Depends, HTTPException, Query
 from sqlalchemy.orm import Session
 
 from ..db.database import get_db
-from ..db.models import User, BuyWanderLogin
-from ..db.schemas import AuctionSearchParams
+from ..db.models import User, BuyWanderLogin, KeywordDigestState
+from ..db.schemas import AuctionSearchParams, KeywordMatchResponse
 from ..dependencies import get_current_user
 from ..services.auth_service import BuyWanderCredentialDecryptError, reauth_bw_login
 from ..services.buywander_api import (
@@ -96,6 +97,28 @@ def search_auctions(
         raise HTTPException(
             status_code=502, detail="Failed to fetch auctions from BuyWander."
         )
+
+
+@router.get("/keyword-matches", response_model=list[KeywordMatchResponse])
+def keyword_matches(
+    user: User = Depends(get_current_user), db: Session = Depends(get_db)
+):
+    state = db.get(KeywordDigestState, user.id)
+    if state is None or not state.matches:
+        return []
+    active_logins = {
+        row.id
+        for row in db.query(BuyWanderLogin.id)
+        .filter(BuyWanderLogin.user_id == user.id, BuyWanderLogin.is_active)
+        .all()
+    }
+    now = time.time()
+    return [
+        match
+        for match in state.matches
+        if match["login_id"] in active_logins
+        and (match["ends_at"] is None or match["ends_at"] > now)
+    ]
 
 
 @router.get("/{auction_id}")

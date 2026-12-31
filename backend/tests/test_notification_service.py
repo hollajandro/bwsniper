@@ -4,7 +4,7 @@ from unittest.mock import MagicMock, Mock
 import pytest
 from requests import HTTPError, Response
 
-from app.services import notification_service as notifications
+from app.services import keyword_digest_email, notification_service as notifications
 
 
 def test_keyword_provider_rejection_is_reported_without_token(monkeypatch):
@@ -49,3 +49,29 @@ def test_smtp_quit_failure_after_acceptance_does_not_trigger_retry(monkeypatch):
     )
 
     smtp.__enter__.return_value.send_message.assert_called_once()
+
+
+def test_keyword_digest_uses_only_an_unambiguous_web_origin(monkeypatch):
+    monkeypatch.setattr(keyword_digest_email, "PUBLIC_APP_URL", "")
+    monkeypatch.setattr(
+        keyword_digest_email,
+        "CORS_ORIGINS",
+        ["http://localhost:3000", "https://sniper.example.invalid/"],
+    )
+    origin = keyword_digest_email.public_app_origin()
+    assert origin == "https://sniper.example.invalid"
+    assert keyword_digest_email.browse_listing_url(origin, "auction/&x=", "login?") == (
+        "https://sniper.example.invalid/browse?open=auction%2F%26x%3D&login_id=login%3F"
+    )
+    monkeypatch.setattr(
+        keyword_digest_email,
+        "CORS_ORIGINS",
+        ["https://one.invalid", "https://two.invalid"],
+    )
+    assert keyword_digest_email.public_app_origin() is None
+    monkeypatch.setattr(
+        keyword_digest_email,
+        "PUBLIC_APP_URL",
+        "https://user:password@sniper.example.invalid",
+    )
+    assert keyword_digest_email.public_app_origin() is None

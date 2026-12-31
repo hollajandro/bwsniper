@@ -9,7 +9,9 @@ from sqlalchemy import create_engine
 from sqlalchemy.orm import sessionmaker
 
 import app.services.keyword_watcher as watcher
+from app.api import auctions as routes
 from app.db.models import Base, BuyWanderLogin, KeywordDigestState, User, UserConfig
+from app.services import keyword_digest_email
 
 original_notify_keyword_digest = watcher.notification_service.notify_keyword_digest
 START = 1_800_000_000
@@ -75,6 +77,7 @@ def update_config(scan):
 def start_digest(scan):
     watcher._scan_once()
     scan.notify.assert_not_called()
+    scan.lookup.reset_mock()
     scan.clock.return_value += 600
 
 
@@ -102,13 +105,20 @@ def test_new_listings_are_batched_across_keywords_and_logins_and_persisted(
     scan.notify.assert_called_once_with(
         scan.config,
         "smtp",
-        [(camera, {"camera", "mirrorless"}), (lens, {"camera", "mirrorless"})],
+        [
+            (camera, {"camera", "mirrorless"}, "login-1"),
+            (lens, {"camera", "mirrorless"}, "login-1"),
+        ],
     )
     with scan.sessions() as db:
         assert set(db.get(KeywordDigestState, "user-1").delivered["smtp"]) == {
             "camera",
             "lens",
         }
+        assert {
+            match["auction_id"]
+            for match in db.get(KeywordDigestState, "user-1").matches
+        } == {"existing", "camera", "lens"}
 
     # Fresh DB engine against the same persisted database.
     restarted = create_engine(scan.url)
@@ -149,6 +159,8 @@ def test_keyword_scan_skips_fallback_and_follows_cursor_after_refresh(
     ]
     watcher._scan_once()
     scan.notify.assert_not_called()
+    with scan.sessions() as db:
+        assert db.get(KeywordDigestState, "user-1").matches == []
     watcher._scan_once()
 
     refresh.assert_called_once()
@@ -161,8 +173,38 @@ def test_keyword_scan_skips_fallback_and_follows_cursor_after_refresh(
     ]
     assert scan.lookup.call_args.kwargs["cursor"] == cursor
     scan.notify.assert_called_once_with(
-        scan.config, "smtp", [(first, {"camera"}), (second, {"camera"})]
+        scan.config,
+        "smtp",
+        [(first, {"camera"}, "login-1"), (second, {"camera"}, "login-1")],
     )
+
+
+def test_dashboard_reads_current_users_live_matches_without_email(scan, monkeypatch):
+    scan.config["notifications"]["smtp"]["enabled"] = False
+    update_config(scan)
+    monkeypatch.setattr(routes, "time", SimpleNamespace(time=scan.clock))
+    old = listing("existing", START - 30)
+    old["endDate"] = datetime.fromtimestamp(START + 60, timezone.utc).isoformat()
+    scan.lookup.return_value = {"items": [old]}
+
+    watcher._scan_once()
+
+    with scan.sessions() as db:
+        user = db.get(User, "user-1")
+        assert routes.keyword_matches(user=user, db=db) == [
+            {
+                "auction_id": "existing",
+                "login_id": "login-1",
+                "title": "Camera",
+                "keywords": ["camera"],
+                "ends_at": START + 60,
+            }
+        ]
+        assert routes.keyword_matches(user=SimpleNamespace(id="other"), db=db) == []
+        scan.clock.return_value += 60
+        assert routes.keyword_matches(user=user, db=db) == []
+    scan.notify.assert_not_called()
+    scan.lookup.assert_called_once()
 
 
 def test_keyword_scan_retries_only_the_channel_that_failed(scan):
@@ -206,6 +248,9 @@ def test_keyword_watcher_can_stop_and_join():
 def test_keyword_scan_sends_one_email_with_all_new_matches(scan, monkeypatch):
     notifications = watcher.notification_service
     monkeypatch.setattr(
+        keyword_digest_email, "PUBLIC_APP_URL", "https://sniper.example.invalid"
+    )
+    monkeypatch.setattr(
         notifications,
         "notify_keyword_digest",
         original_notify_keyword_digest,
@@ -219,9 +264,13 @@ def test_keyword_scan_sends_one_email_with_all_new_matches(scan, monkeypatch):
     )
     update_config(scan)
     start_digest(scan)
-    scan.lookup.return_value = {
-        "items": [listing("auction-1"), listing("auction-2", title="Camera Lens")]
-    }
+    camera = listing("auction-1", title="Camera & <Lens>")
+    camera["item"]["images"] = [
+        {"url": "https://images.example.invalid/camera.jpg?width=200&size=small"}
+    ]
+    lens = listing("auction-2", title="Camera Lens")
+    lens["item"]["imageUrl"] = "javascript:bad()"
+    scan.lookup.return_value = {"items": [camera, lens]}
     smtp = Mock()
     smtp.__enter__ = Mock(return_value=smtp)
     smtp.__exit__ = Mock(return_value=False)
@@ -235,6 +284,22 @@ def test_keyword_scan_sends_one_email_with_all_new_matches(scan, monkeypatch):
     smtp.send_message.assert_called_once()
     message = smtp.send_message.call_args.args[0]
     assert message["Subject"] == "Keyword digest: 2 new auctions"
-    assert "Camera Lens" in message.get_payload()
-    assert "auctionId=auction-1" in message.get_payload()
-    assert "auctionId=auction-2" in message.get_payload()
+    plain = message.get_body(("plain",)).get_content()
+    html = message.get_body(("html",)).get_content()
+    assert "Camera Lens" in plain
+    assert (
+        "https://sniper.example.invalid/browse?open=auction-1&login_id=login-1" in plain
+    )
+    assert "open=auction-2&login_id=login-1" in plain
+    assert "buywander.com" not in plain
+    assert (
+        'href="https://sniper.example.invalid/browse?open=auction-1&amp;login_id=login-1"'
+        in html
+    )
+    assert (
+        'src="https://images.example.invalid/camera.jpg?width=200&amp;size=small"'
+        in html
+    )
+    assert "Camera &amp; &lt;Lens&gt;" in html
+    assert "No photo available" in html
+    assert "javascript:" not in html

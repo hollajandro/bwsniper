@@ -81,6 +81,30 @@ const BROWSE_VIEWS = {
   list: 'List View',
 }
 
+function visibleListingAnchor(scroller, removedIds) {
+  const viewport = scroller.getBoundingClientRect()
+  for (const card of scroller.querySelectorAll('[data-auction-id]')) {
+    const id = card.dataset.auctionId
+    if (removedIds?.has(id)) continue
+    const rect = card.getBoundingClientRect()
+    if (rect.bottom > viewport.top + 1 && rect.top < viewport.bottom) {
+      return { id, distFromTop: rect.top - viewport.top }
+    }
+  }
+  return null
+}
+
+function restoreListingAnchor(scroller, anchor, requireLive = false) {
+  const card = [...scroller.querySelectorAll('[data-auction-id]')]
+    .find(node => node.dataset.auctionId === anchor.id)
+  if (!card || (requireLive && Date.parse(card.dataset.auctionEndsAt) <= Date.now())) {
+    return false
+  }
+  const offset = card.getBoundingClientRect().top - scroller.getBoundingClientRect().top
+  scroller.scrollTop += offset - anchor.distFromTop
+  return true
+}
+
 export function auctionIdentityKeys(auction) {
   return [
     auction?.id,
@@ -1159,7 +1183,9 @@ function SplitListings({ items, loginId, selected, onSelect, onDetails }) {
           const image = getItemImage(listing.item)
           const previewing = listing.id === preview.id
           return (
-            <li key={listing.id} data-auction-id={listing.id} className="card flex items-center gap-2 px-2">
+            <li key={listing.id} data-auction-id={listing.id}
+              data-auction-ends-at={listing.offerId ? listing.endsAt : listing.endDate}
+              className="card flex items-center gap-2 px-2">
               {!listing.offerId && (
                 <input type="checkbox" aria-label={`Select ${title}`} checked={selected.has(listing.id)}
                   onChange={() => onSelect(listing.id)} className="w-4 h-4 shrink-0 accent-bw-blue" />
@@ -1194,7 +1220,8 @@ function OfferCards({ offers, layout, onDetails }) {
         const item = offer.item || {}
         const image = getItemImage(item)
         return (
-          <button key={offer.id} data-auction-id={offer.id} type="button" onClick={() => onDetails(offer)}
+          <button key={offer.id} data-auction-id={offer.id} data-auction-ends-at={offer.endsAt}
+            type="button" onClick={() => onDetails(offer)}
             className={`card card-elevated text-left overflow-hidden min-w-0 ${layout === 'list' ? 'flex items-center' : 'flex flex-col'}`}>
             {image && <img src={image} alt="" loading="lazy" className={`object-contain bg-gray-950 ${layout === 'list' ? 'w-16 h-16 shrink-0' : IMG_H[layout] + ' w-full'}`} />}
             <span className="flex flex-col gap-2 p-3 min-w-0">
@@ -1221,6 +1248,7 @@ export default function Browse() {
   const LS_ENDED         = `bw_ended_auctions_${uid}`
   const LS_RECENTLY      = `bw_recently_viewed_${uid}`
   const LS_VIEW          = `bw_browse_view_${uid}`
+  const LS_GRID_SIZE     = `bw_browse_grid_size_${uid}`
 
   const { get, post, put, del } = useApi()
 
@@ -1260,6 +1288,30 @@ export default function Browse() {
   // Stable live list — updated with scroll preservation when items are removed
   const [liveItems, setLiveItems] = useState([])
   const scrollAnchorRef = useRef(null) // { id, distFromTop } captured before removal
+  const resumeScrollRef = useRef(null)
+  const resetScrollOnUpdate = useRef(false)
+
+  // Activity disconnects layout effects before hiding Browse and reconnects
+  // them when it returns, with the loaded results still mounted.
+  useLayoutEffect(() => {
+    const scroller = scrollerRef.current
+    const saved = resumeScrollRef.current
+    if (saved) {
+      resumeScrollRef.current = null
+      if (!saved.anchor) scroller.scrollTop = saved.scrollTop
+      else if (!restoreListingAnchor(scroller, saved.anchor, true)) {
+        scroller.scrollTop = 0
+        resetScrollOnUpdate.current = true
+      }
+    }
+    return () => {
+      const scrollTop = scroller.scrollTop
+      resumeScrollRef.current = {
+        scrollTop,
+        anchor: scrollTop > 0 ? visibleListingAnchor(scroller) : null,
+      }
+    }
+  }, [])
 
   // Layout
   const [view, setView] = useState(() => {
@@ -1269,7 +1321,13 @@ export default function Browse() {
     } catch {}
     return 'grid'
   })
-  const [gridSize, setGridSize] = useState('medium')
+  const [gridSize, setGridSize] = useState(() => {
+    try {
+      const saved = localStorage.getItem(LS_GRID_SIZE)
+      if (Object.hasOwn(GRID_COLS, saved)) return saved
+    } catch {}
+    return 'medium'
+  })
 
   // Mobile sidebar toggle (Feature 17)
   const [sidebarOpen, setSidebarOpen] = useState(false)
@@ -1486,13 +1544,17 @@ export default function Browse() {
 
   // Deep-link: ?open={auctionId}&login_id={loginId} — navigate here from Dashboard
   const [searchParams, setSearchParams] = useSearchParams()
+  const initialLinkedLogin = useRef(searchParams.has('open') ? searchParams.get('login_id') : null)
   useEffect(() => {
     const openId = searchParams.get('open')
-    if (!openId) return
+    if (!openId || !loginId) return
 
     // If a login_id was provided, use it so the modal can fetch details
     const paramLoginId = searchParams.get('login_id')
-    if (paramLoginId && paramLoginId !== loginId) setLoginId(paramLoginId)
+    if (paramLoginId !== loginId && logins.some(l => l.id === paramLoginId && l.is_active !== false)) {
+      setLoginId(paramLoginId)
+      return
+    }
 
     // Prefer cached data (instant); fall back to a stub so the modal fetches via API
     const fromLive = liveItems.find(a => !a.offerId && a.id === openId)
@@ -1505,7 +1567,7 @@ export default function Browse() {
     // Not in any cache yet — open modal with stub; AuctionDetailModal fetches full details
     setDetailTarget({ id: openId })
     setSearchParams({}, { replace: true })
-  }, [searchParams])
+  }, [searchParams, loginId, logins])
   const [defaultSec, setDefaultSec]     = useState(5)
   const [snipeSuccess, setSnipeSuccess] = useState('')
   const [defaultLocationId, setDefaultLocationId] = useState('')
@@ -1517,8 +1579,12 @@ export default function Browse() {
       const data = await res.json()
       setLogins(data)
       if (data.length) {
-        setLoginId(data[0].id)
-        reloadSnipes(data[0].id)
+        const initialLogin = data.find(l => l.id === initialLinkedLogin.current && l.is_active !== false)
+          || data.find(l => l.is_active !== false)
+          || data[0]
+        setLoginId(current =>
+          data.some(l => l.id === current && l.is_active !== false) ? current : initialLogin.id
+        )
       }
     })
     get('/settings').then(async res => {
@@ -1529,21 +1595,25 @@ export default function Browse() {
     })
   }, [get])
 
+  useEffect(() => { reloadSnipes() }, [loginId, get])
+
   // ── Load locations when login changes (no defaultLocationId dep to avoid double-fetch) ──
   const defaultLocationIdRef = useRef(defaultLocationId)
   useEffect(() => { defaultLocationIdRef.current = defaultLocationId }, [defaultLocationId])
 
   // Tracks whether we've already applied the default location once — never apply again after that
   const defaultLocAppliedRef = useRef(false)
+  const locationsLoginRef = useRef('')
 
   useEffect(() => {
-    if (!loginId) return
+    if (!loginId || locationsLoginRef.current === loginId) return
     setLocsLoading(true)
     get(`/auctions/locations/list?login_id=${loginId}`)
       .then(async res => {
         if (!res.ok) return
         const data = await res.json()
         const locs = Array.isArray(data) ? data : data.locations || []
+        locationsLoginRef.current = loginId
         setLocations(locs)
         try {
           const saved = localStorage.getItem(LS_LOCATIONS)
@@ -1670,6 +1740,8 @@ export default function Browse() {
   // ── Maintain stable live list with scroll preservation on item removal ────
   useEffect(() => {
     const now = Date.now()
+    const preservePosition = !resetScrollOnUpdate.current
+    resetScrollOnUpdate.current = false
     const newLive = filteredItems.filter(a => {
       const end = a.offerId ? a.endsAt : a.endDate
       return !end || new Date(end).getTime() > now
@@ -1681,22 +1753,8 @@ export default function Browse() {
       const nextIds = new Set(newLive.map(a => a.id))
       const removedIds = new Set([...prevIds].filter(id => !nextIds.has(id)))
 
-      if (removedIds.size > 0 && scrollerRef.current) {
-        // Capture first visible non-removed card as scroll anchor before update
-        const scroller = scrollerRef.current
-        const scrollerTop = scroller.getBoundingClientRect().top
-        const cards = scroller.querySelectorAll('[data-auction-id]')
-        for (const card of cards) {
-          if (removedIds.has(card.dataset.auctionId)) continue
-          const rect = card.getBoundingClientRect()
-          if (rect.bottom > scrollerTop + 1) {
-            scrollAnchorRef.current = {
-              id: card.dataset.auctionId,
-              distFromTop: rect.top - scrollerTop,
-            }
-            break
-          }
-        }
+      if (preservePosition && removedIds.size > 0 && scrollerRef.current) {
+        scrollAnchorRef.current = visibleListingAnchor(scrollerRef.current, removedIds)
       }
 
       return newLive
@@ -1706,12 +1764,9 @@ export default function Browse() {
   // After render: restore scroll so anchor item is at the same position
   useLayoutEffect(() => {
     if (!scrollAnchorRef.current || !scrollerRef.current) return
-    const { id, distFromTop } = scrollAnchorRef.current
+    const anchor = scrollAnchorRef.current
     scrollAnchorRef.current = null
-    const card = scrollerRef.current.querySelector(`[data-auction-id="${id}"]`)
-    if (!card) return
-    const newDist = card.getBoundingClientRect().top - scrollerRef.current.getBoundingClientRect().top
-    scrollerRef.current.scrollTop += newDist - distFromTop
+    restoreListingAnchor(scrollerRef.current, anchor)
   }, [liveItems])
 
   // ── Fetch page 1, replace items (triggered by filter changes) ─────────────
@@ -1748,7 +1803,9 @@ export default function Browse() {
     }
   }, [loginId, watchedMode, buildBody, post, query])
 
-  useEffect(() => { fetchAuctions() }, [fetchAuctions])
+  useEffect(() => {
+    if (resultsQuery !== query) fetchAuctions()
+  }, [fetchAuctions, query, resultsQuery])
 
   // Local watches are snapshots, not BuyWander watches. Refresh their live data
   // independently so one unavailable auction does not block the watched list.
@@ -1878,6 +1935,11 @@ export default function Browse() {
     try { localStorage.setItem(LS_VIEW, next) } catch {}
   }
 
+  function selectGridSize(next) {
+    setGridSize(next)
+    try { localStorage.setItem(LS_GRID_SIZE, next) } catch {}
+  }
+
   function openListing(listing) {
     setDetailTarget(listing)
     if (!listing.offerId) recordView(listing)
@@ -1968,7 +2030,7 @@ export default function Browse() {
           <select
             id="browse-filter-account"
             value={loginId}
-            onChange={e => { setLoginId(e.target.value); reloadSnipes(e.target.value) }}
+            onChange={e => setLoginId(e.target.value)}
             className="w-full bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm focus:outline-none focus:ring-2 focus:ring-bw-blue"
           >
             {logins.map(l => (
@@ -2152,7 +2214,7 @@ export default function Browse() {
             </select>
           )}
           {(view === 'grid' || view === 'shelf') && (
-            <select aria-label="Grid size" value={gridSize} onChange={e => setGridSize(e.target.value)}
+            <select aria-label="Grid size" value={gridSize} onChange={e => selectGridSize(e.target.value)}
               className="bg-gray-800 border border-gray-700 rounded px-2 py-1.5 text-sm">
               <option value="small">Small</option>
               <option value="medium">Medium</option>
@@ -2194,7 +2256,7 @@ export default function Browse() {
         })()}
 
         {/* Results */}
-        <div ref={scrollerRef} className="flex-1 overflow-y-auto p-5">
+        <div ref={scrollerRef} role="region" aria-label="Browse listings" className="flex-1 overflow-y-auto p-5">
           {browsingCatalog && searchError && (
             <p role="alert" className="mb-4 text-sm text-bw-red">{searchError}</p>
           )}
@@ -2436,6 +2498,7 @@ export default function Browse() {
                   <div
                     key={auction.id}
                     data-auction-id={auction.id}
+                    data-auction-ends-at={auction.endDate}
                     role="button"
                     tabIndex={0}
                     aria-label={`View auction details for ${item.title || 'untitled auction'}`}
@@ -2569,6 +2632,7 @@ export default function Browse() {
                       <tr
                         key={auction.id}
                         data-auction-id={auction.id}
+                        data-auction-ends-at={auction.endDate}
                         role="button"
                         tabIndex={0}
                         aria-label={`View auction details for ${item.title || 'untitled auction'}`}

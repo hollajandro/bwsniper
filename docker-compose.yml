@@ -74,6 +74,7 @@ services:
       # Allowed CORS origins — comma-separated.
       # Must include the URL your browser uses to reach the frontend.
       CORS_ORIGINS: "${CORS_ORIGINS:-http://localhost}"
+      PUBLIC_APP_URL: "${PUBLIC_APP_URL:-}"
 
       # Optional: Serper.dev API key for Google Shopping price comparison.
       # Free tier: 2,500 searches/month — https://serper.dev

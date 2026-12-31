@@ -1,4 +1,5 @@
-import { BrowserRouter, Routes, Route, Navigate } from 'react-router-dom'
+import { Activity, useEffect, useState } from 'react'
+import { BrowserRouter, Routes, Route, Navigate, useLocation } from 'react-router-dom'
 import { AuthProvider, useAuth } from './context/AuthContext'
 import Navbar from './components/Navbar'
 import Login from './pages/Login'
@@ -18,8 +19,10 @@ const Spinner = () => (
 
 function ProtectedRoute({ children }) {
   const { user, loading } = useAuth()
+  const { pathname, search } = useLocation()
   if (loading) return <Spinner />
-  return user ? children : <Navigate to="/login" replace />
+  const browseSearch = pathname === '/browse' && new URLSearchParams(search).has('open') ? search : ''
+  return user ? children : <Navigate to="/login" replace state={{ browseSearch }} />
 }
 
 function AdminRoute({ children }) {
@@ -29,14 +32,49 @@ function AdminRoute({ children }) {
   return user.is_admin ? children : <Navigate to="/" replace />
 }
 
+function AppPages() {
+  const location = useLocation()
+  const browsing = /^\/browse\/?$/i.test(location.pathname)
+  const [visitedBrowse, setVisitedBrowse] = useState(browsing)
+  useEffect(() => {
+    if (browsing) setVisitedBrowse(true)
+  }, [browsing])
+
+  return (
+    <>
+      {(browsing || visitedBrowse) && (
+        <Activity mode={browsing ? 'visible' : 'hidden'}>
+          <Routes location={browsing ? location : '/browse'}>
+            <Route path="/browse" element={<Browse />} />
+          </Routes>
+        </Activity>
+      )}
+      <Routes>
+        <Route path="/" element={<Dashboard />} />
+        <Route path="/browse" element={null} />
+        <Route path="/history" element={<History />} />
+        <Route path="/cart" element={<Cart />} />
+        <Route path="/settings" element={<Settings />} />
+        <Route path="/log" element={<Log />} />
+        <Route path="/admin" element={<AdminRoute><Admin /></AdminRoute>} />
+        <Route path="*" element={<Navigate to="/" replace />} />
+      </Routes>
+    </>
+  )
+}
+
 function AppRoutes() {
   const { user, loading } = useAuth()
+  const { state } = useLocation()
+  const afterLogin = typeof state?.browseSearch === 'string' && state.browseSearch.startsWith('?')
+    ? { pathname: '/browse', search: state.browseSearch }
+    : '/'
 
   if (loading) return <Spinner />
 
   return (
     <Routes>
-      <Route path="/login" element={user ? <Navigate to="/" replace /> : <Login />} />
+      <Route path="/login" element={user ? <Navigate to={afterLogin} replace /> : <Login />} />
       <Route
         path="/*"
         element={
@@ -47,16 +85,7 @@ function AppRoutes() {
               </a>
               <Navbar />
               <main id="main-content" tabIndex={-1} className="flex-1 overflow-hidden">
-                <Routes>
-                  <Route path="/" element={<Dashboard />} />
-                  <Route path="/browse" element={<Browse />} />
-                  <Route path="/history" element={<History />} />
-                  <Route path="/cart" element={<Cart />} />
-                  <Route path="/settings" element={<Settings />} />
-                  <Route path="/log" element={<Log />} />
-                  <Route path="/admin" element={<AdminRoute><Admin /></AdminRoute>} />
-                  <Route path="*" element={<Navigate to="/" replace />} />
-                </Routes>
+                <AppPages key={user?.user_id} />
               </main>
             </div>
           </ProtectedRoute>

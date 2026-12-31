@@ -340,6 +340,7 @@ class KeywordDigestState(Base):
     delivered: Mapped[dict[str, dict[str, float]]] = mapped_column(
         JSON, nullable=False, default=dict
     )
+    matches: Mapped[list[dict]] = mapped_column(JSON, nullable=False, default=list)
 
 
 class EventLog(Base):

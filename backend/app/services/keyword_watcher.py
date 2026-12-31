@@ -9,7 +9,6 @@ from dataclasses import dataclass, field
 
 import requests
 from sqlalchemy import select
-from sqlalchemy.orm import Session
 
 from ..db.database import SessionLocal
 from ..db.models import BuyWanderLogin, KeywordDigestState, User, UserConfig
@@ -23,33 +22,35 @@ log = logging.getLogger(__name__)
 _SCAN_INTERVAL = 600
 _LOOKBACK_SECONDS = 7 * 24 * 3600
 _MAX_PAGES = 5
+_MAX_DASHBOARD_MATCHES = 50
 
 
 @dataclass
 class _Match:
     auction: dict
+    login_id: str
     started_at: float
     keywords: set[str] = field(default_factory=set)
 
 
-def _listing_start(auction: dict) -> float | None:
+def _listing_time(auction: dict, field: str) -> float | None:
     try:
-        start = parse_dt(auction.get("startDate") or "")
-        return start.timestamp() if start.tzinfo is not None else None
+        date = parse_dt(auction.get(field) or "")
+        return date.timestamp() if date.tzinfo is not None else None
     except (AttributeError, TypeError, ValueError, OverflowError):
         return None
 
 
 def _scan_login(
-    db: Session,
     login: BuyWanderLogin,
     keywords: list[str],
     locations: dict[str, list[str]],
     cutoff: float,
     matches: dict[str, _Match],
-) -> None:
+) -> bool:
     bw_session = create_bw_session(login.encrypted_cookies)
     refreshed = False
+    complete = True
     try:
         for keyword in keywords:
             cursor = None
@@ -73,14 +74,18 @@ def _scan_login(
                         if exc.response is None or exc.response.status_code != 401:
                             raise
                         if refreshed:
-                            return
+                            return False
                         refreshed = True
-                        renewed = reauth_bw_login(login, db)
+                        with SessionLocal() as db:
+                            current_login = db.get(BuyWanderLogin, login.id)
+                            if current_login is None or not current_login.is_active:
+                                return False
+                            renewed = reauth_bw_login(current_login, db)
                         bw_session.close()
                         bw_session = renewed
                         result = with_retry(fetch)
                 except Exception as exc:
-                    db.rollback()
+                    complete = False
                     log.warning("Keyword search failed (%s)", type(exc).__name__)
                     break
 
@@ -88,14 +93,16 @@ def _scan_login(
                     break
                 recent = False
                 for auction in result.get("items") or []:
-                    started_at = _listing_start(auction)
+                    started_at = _listing_time(auction, "startDate")
                     if started_at is None or started_at <= cutoff:
                         continue
                     recent = True
                     auction_id = auction.get("id")
                     if not isinstance(auction_id, str) or not auction_id:
                         continue
-                    match = matches.setdefault(auction_id, _Match(auction, started_at))
+                    match = matches.setdefault(
+                        auction_id, _Match(auction, login.id, started_at)
+                    )
                     match.keywords.add(keyword)
 
                 next_cursor = result.get("cursor")
@@ -104,6 +111,7 @@ def _scan_login(
                 cursor = next_cursor
     finally:
         bw_session.close()
+    return complete
 
 
 def _digest_cutoff(user_id: str, now: float) -> float | None:
@@ -117,21 +125,52 @@ def _digest_cutoff(user_id: str, now: float) -> float | None:
         state = db.get(KeywordDigestState, user_id)
         if state is None:
             db.add(KeywordDigestState(user_id=user_id, started_at=now, delivered={}))
-            return None
+            return now
         return max(state.started_at, now - _LOOKBACK_SECONDS)
 
 
-def _claim_digests(
+def _dashboard_snapshot(matches: dict[str, _Match], now: float) -> list[dict]:
+    result = []
+    for auction_id, match in sorted(
+        matches.items(), key=lambda entry: entry[1].started_at, reverse=True
+    ):
+        ends_at = _listing_time(match.auction, "endDate")
+        if match.started_at > now or (ends_at is not None and ends_at <= now):
+            continue
+        item = match.auction.get("item") or {}
+        result.append(
+            {
+                "auction_id": auction_id,
+                "login_id": match.login_id,
+                "title": str(
+                    item.get("title")
+                    or match.auction.get("handle")
+                    or "Untitled auction"
+                )[:300],
+                "keywords": sorted(match.keywords, key=str.casefold),
+                "ends_at": ends_at,
+            }
+        )
+        if len(result) == _MAX_DASHBOARD_MATCHES:
+            break
+    return result
+
+
+def _save_scan(
     user_id: str,
     channels: tuple[str, ...],
     cutoff: float,
+    now: float,
     matches: dict[str, _Match],
+    snapshot: list[dict] | None,
 ) -> dict[str, dict[str, _Match]]:
     """Commit delivery claims before sending so a restart cannot replay them."""
     with SessionLocal.begin() as db:
         state = db.get(KeywordDigestState, user_id, with_for_update=True)
         if state is None:
             return {}
+        if snapshot is not None and snapshot != state.matches:
+            state.matches = snapshot
         delivered = {
             channel: {
                 auction_id: started_at
@@ -144,7 +183,9 @@ def _claim_digests(
         for channel in channels:
             seen = delivered.setdefault(channel, {})
             candidates = {
-                key: match for key, match in matches.items() if key not in seen
+                key: match
+                for key, match in matches.items()
+                if key not in seen and cutoff < match.started_at <= now
             }
             if candidates:
                 digests[channel] = candidates
@@ -181,60 +222,64 @@ def _scan_once() -> None:
             .filter(BuyWanderLogin.is_active.is_(True))
             .all()
         )
-        logins_by_user: dict[str, list[BuyWanderLogin]] = defaultdict(list)
-        configs = {}
-        for login, record in rows:
-            logins_by_user[login.user_id].append(login)
-            configs[login.user_id] = record.config_json
+        db.expunge_all()
 
-        for user_id, logins in logins_by_user.items():
-            try:
-                cfg = json.loads(configs[user_id])
-            except (TypeError, ValueError):
-                log.warning("Could not parse keyword watch configuration")
-                continue
+    logins_by_user: dict[str, list[BuyWanderLogin]] = defaultdict(list)
+    configs = {}
+    for login, record in rows:
+        logins_by_user[login.user_id].append(login)
+        configs[login.user_id] = record.config_json
 
-            settings = cfg.get("notifications", {})
-            keywords = list(
-                dict.fromkeys(
-                    kw.strip()
-                    for kw in settings.get("keyword_watches", [])
-                    if kw.strip()
-                )
+    for user_id, logins in logins_by_user.items():
+        try:
+            cfg = json.loads(configs[user_id])
+        except (TypeError, ValueError):
+            log.warning("Could not parse keyword watch configuration")
+            continue
+
+        settings = cfg.get("notifications", {})
+        keywords = list(
+            dict.fromkeys(
+                kw.strip() for kw in settings.get("keyword_watches", []) if kw.strip()
             )
-            channels = notification_service.enabled_channels(cfg)
-            if not keywords or not channels:
-                continue
-            cutoff = _digest_cutoff(user_id, now)
-            if cutoff is None:
-                continue
+        )
+        if not keywords:
+            continue
+        channels = notification_service.enabled_channels(cfg)
+        cutoff = _digest_cutoff(user_id, now)
+        if cutoff is None:
+            continue
 
-            matches: dict[str, _Match] = {}
-            locations = settings.get("keyword_watch_locations") or {}
-            for login in logins:
-                _scan_login(db, login, keywords, locations, cutoff, matches)
-
-            # Finish the read transaction before making any notification calls.
-            db.commit()
-            for channel, digest in _claim_digests(
-                user_id, channels, cutoff, matches
-            ).items():
-                try:
-                    notification_service.notify_keyword_digest(
-                        cfg,
-                        channel,
-                        [(match.auction, match.keywords) for match in digest.values()],
-                    )
-                except notification_service.NotificationDeliveryUnconfirmed:
-                    log.warning(
-                        "Keyword digest delivery unconfirmed (%s); not retrying",
-                        channel,
-                    )
-                except Exception as exc:
-                    log.warning(
-                        "Keyword digest failed (%s): %s", channel, type(exc).__name__
-                    )
-                    _release_failed_digest(user_id, channel, digest)
+        matches: dict[str, _Match] = {}
+        locations = settings.get("keyword_watch_locations") or {}
+        complete = True
+        for login in logins:
+            if not _scan_login(
+                login, keywords, locations, now - _LOOKBACK_SECONDS, matches
+            ):
+                complete = False
+        snapshot = _dashboard_snapshot(matches, now) if complete else None
+        for channel, digest in _save_scan(
+            user_id, channels, cutoff, now, matches, snapshot
+        ).items():
+            try:
+                notification_service.notify_keyword_digest(
+                    cfg,
+                    channel,
+                    [
+                        (match.auction, match.keywords, match.login_id)
+                        for match in digest.values()
+                    ],
+                )
+            except notification_service.NotificationDeliveryUnconfirmed:
+                log.warning(
+                    "Keyword digest delivery unconfirmed (%s); not retrying", channel
+                )
+            except Exception as exc:
+                log.warning(
+                    "Keyword digest failed (%s): %s", channel, type(exc).__name__
+                )
+                _release_failed_digest(user_id, channel, digest)
 
 
 class KeywordWatcher(threading.Thread):

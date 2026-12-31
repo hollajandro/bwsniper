@@ -90,6 +90,9 @@ CORS_ORIGINS: list[str] = [
     if o.strip()
 ]
 
+# Absolute browser-facing origin for links generated outside an HTTP request.
+PUBLIC_APP_URL = os.getenv("PUBLIC_APP_URL", "").strip()
+
 # Fernet key for encrypting BuyWander credentials at rest.
 # If not set, generates one on first run and writes to DATA_DIR/fernet.key
 # IMPORTANT: You MUST back up this key file or set FERNET_KEY env var in production.

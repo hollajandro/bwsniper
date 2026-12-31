@@ -554,6 +554,80 @@ function WinToast({ title, price, onClose }) {
 
 // ─── Main Dashboard ───────────────────────────────────────────────────────────
 
+function KeywordMatches({ keywords }) {
+  const { get } = useApi()
+  const [matches, setMatches] = useState(null)
+  const [failed, setFailed] = useState(false)
+  const hasKeywords = keywords.length > 0
+
+  useEffect(() => {
+    if (!hasKeywords) return
+    const controller = new AbortController()
+    get('/auctions/keyword-matches', { signal: controller.signal })
+      .then(async res => {
+        if (!res.ok) throw new Error('Could not load keyword matches.')
+        const data = await res.json()
+        if (!controller.signal.aborted) setMatches(data)
+      })
+      .catch(() => {
+        if (!controller.signal.aborted) setFailed(true)
+      })
+    return () => controller.abort()
+  }, [get, hasKeywords])
+
+  const terms = new Set(keywords.map(keyword => keyword.trim()))
+  const visible = (matches || []).map(match => ({
+    ...match, keywords: match.keywords.filter(keyword => terms.has(keyword)),
+  })).filter(match => match.keywords.length > 0)
+
+  return (
+    <section aria-labelledby="dashboard-keyword-matches">
+      <div className="flex flex-wrap items-center justify-between gap-2 mb-3">
+        <h2 id="dashboard-keyword-matches" className="text-base font-semibold text-gray-100">
+          Keyword Matches
+          {visible.length > 0 && <span className="ml-2 text-sm font-normal text-gray-400">({visible.length})</span>}
+        </h2>
+        <Link to="/settings" className="text-xs text-bw-blue hover:underline">Manage keyword watches</Link>
+      </div>
+      {!hasKeywords ? (
+        <p className="text-sm text-gray-400">Add keyword watches in Settings to see matching auctions here.</p>
+      ) : failed ? (
+        <p role="status" className="text-sm text-bw-red">Could not load keyword matches. Try refreshing the dashboard.</p>
+      ) : matches === null ? (
+        <p role="status" className="text-sm text-gray-400">Loading keyword matches…</p>
+      ) : !visible.length ? (
+        <p className="text-sm text-gray-400">No recent matches. The watcher checks every 10 minutes.</p>
+      ) : (
+        <ul className="max-h-80 overflow-y-auto divide-y divide-gray-800 rounded-lg border border-gray-800">
+          {visible.map(match => {
+            const params = new URLSearchParams({ open: match.auction_id, login_id: match.login_id })
+            const end = match.ends_at ? new Date(match.ends_at * 1000) : null
+            return (
+              <li key={match.auction_id} className="flex flex-wrap items-center justify-between gap-x-5 gap-y-2 px-4 py-3">
+                <div className="min-w-0">
+                  <Link to={`/browse?${params}`} className="break-words text-sm font-medium text-gray-100 hover:text-bw-blue">
+                    {match.title}
+                  </Link>
+                  <div className="mt-1 flex flex-wrap gap-1.5">
+                    {match.keywords.map(keyword => (
+                      <span key={keyword} className="rounded bg-bw-blue/10 px-2 py-0.5 text-xs text-bw-blue">{keyword}</span>
+                    ))}
+                  </div>
+                </div>
+                {end && (
+                  <time dateTime={end.toISOString()} className="text-xs text-gray-400">
+                    Ends {end.toLocaleString([], { dateStyle: 'medium', timeStyle: 'short' })}
+                  </time>
+                )}
+              </li>
+            )
+          })}
+        </ul>
+      )}
+    </section>
+  )
+}
+
 export default function Dashboard() {
   const { get, del } = useApi()
   const { user } = useAuth()
@@ -784,6 +858,8 @@ export default function Dashboard() {
           </div>
         )}
       </section>
+
+      <KeywordMatches keywords={settings?.notifications?.keyword_watches || []} />
 
       {/* Past snipes */}
       {past.length > 0 && (

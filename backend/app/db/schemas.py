@@ -179,6 +179,14 @@ _ALLOWED_SORT = frozenset(
 _SORT_ALIASES = {"NewlyListed": "NewArrivals"}
 
 
+class KeywordMatchResponse(BaseModel):
+    auction_id: str
+    login_id: str
+    title: str
+    keywords: list[str]
+    ends_at: float | None = None
+
+
 class AuctionSearchParams(BaseModel):
     login_id: str
     page: int = Field(default=1, ge=1)

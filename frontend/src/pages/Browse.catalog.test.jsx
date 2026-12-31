@@ -1,5 +1,6 @@
 import { fireEvent, render, screen, waitFor, within } from '@testing-library/react'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
+import { Activity } from 'react'
 import { MemoryRouter } from 'react-router-dom'
 import Browse from './Browse'
 
@@ -23,8 +24,8 @@ const offer = {
 }
 const cursor = { searchType: 'BuyNowOnly', buyNow: [123, offer.offerId] }
 
-function renderBrowse() {
-  return render(<MemoryRouter><Browse /></MemoryRouter>)
+function renderBrowse(path = '/browse') {
+  return render(<MemoryRouter initialEntries={[path]}><Browse /></MemoryRouter>)
 }
 
 beforeEach(() => {
@@ -53,6 +54,63 @@ beforeEach(() => {
 })
 
 describe('Browse catalog layouts', () => {
+  it.each([false, true])('restores a later-page scroll anchor unless it ends while away (%s)', async anchorEnds => {
+    const now = Date.now()
+    const time = vi.spyOn(Date, 'now').mockReturnValue(now)
+    const close = soon => new Date(now + (soon ? 1000 : 60_000)).toISOString()
+    const first = { ...camera, endDate: close(!anchorEnds) }
+    const anchor = { ...drill, endDate: close(anchorEnds) }
+    const last = { id: 'last', item: { title: 'Last auction' }, endDate: close(false) }
+    api.post.mockImplementation(async (_path, body) => response(body.page === 1
+      ? { items: [first], cursor: { auctions: [1, first.id] } }
+      : { items: [anchor, last], cursor: null }))
+    const page = mode => <MemoryRouter><Activity mode={mode}><Browse /></Activity></MemoryRouter>
+    try {
+      const rendered = render(page('visible'))
+      await screen.findByText(anchor.item.title)
+      const scroller = screen.getByRole('region', { name: 'Browse listings' })
+      scroller.getBoundingClientRect = () => ({ top: 0, bottom: 150 })
+      const cards = () => [...scroller.querySelectorAll('[data-auction-id]')]
+      cards().forEach(card => {
+        card.getBoundingClientRect = () => {
+          const top = cards().indexOf(card) * 180 - scroller.scrollTop
+          return { top, bottom: top + 180 }
+        }
+      })
+      scroller.scrollTop = 210
+      api.post.mockClear()
+
+      rendered.rerender(page('hidden'))
+      scroller.scrollTop = 0
+      time.mockReturnValue(now + 2000)
+      rendered.rerender(page('visible'))
+
+      if (anchorEnds) {
+        await waitFor(() => expect(screen.queryByText(anchor.item.title)).toBeNull())
+        expect(scroller.scrollTop).toBe(0)
+      } else {
+        await waitFor(() => expect(screen.queryByText(first.item.title)).toBeNull())
+        expect(screen.getByText(anchor.item.title)).toBeTruthy()
+        expect(scroller.scrollTop).toBe(30)
+      }
+      expect(api.post).not.toHaveBeenCalled()
+    } finally {
+      time.mockRestore()
+    }
+  })
+
+  it('opens a linked auction with the specified account instead of the default', async () => {
+    const get = api.get.getMockImplementation()
+    api.get.mockImplementation(async path => path === '/logins'
+      ? response([{ id: 'login-1' }, { id: 'login-2' }])
+      : get(path))
+    renderBrowse('/browse?open=camera-1&login_id=login-2')
+    const dialog = await screen.findByRole('dialog')
+    expect(await within(dialog).findByText('Missing lens cap')).toBeTruthy()
+    expect(api.get).toHaveBeenCalledWith('/auctions/camera-1?login_id=login-2')
+    expect(api.get).not.toHaveBeenCalledWith('/auctions/camera-1?login_id=login-1')
+  })
+
   it('does not render a previous category after the new search fails', async () => {
     api.post.mockImplementation(async (_path, body) => body.categories.includes('Tools')
       ? response({ detail: 'Upstream unavailable' }, 502)
@@ -104,12 +162,15 @@ describe('Browse catalog layouts', () => {
 
     fireEvent.change(screen.getByLabelText('Browse view'), { target: { value: 'grid' } })
     expect(screen.getByRole('checkbox', { name: 'Tools', exact: true }).checked).toBe(true)
+    fireEvent.change(screen.getByLabelText('Grid size'), { target: { value: 'large' } })
     fireEvent.change(screen.getByLabelText('Browse view'), { target: { value: 'split' } })
     expect(screen.getByRole('complementary', { name: 'Listing preview' })).toBeTruthy()
 
     page.unmount()
     renderBrowse()
     expect(screen.getByLabelText('Browse view').value).toBe('split')
+    fireEvent.change(screen.getByLabelText('Browse view'), { target: { value: 'grid' } })
+    expect(screen.getByLabelText('Grid size').value).toBe('large')
   })
 
   it('shows fresh publicNotes in both the auction dialog and the split preview', async () => {

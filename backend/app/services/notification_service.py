@@ -12,7 +12,7 @@ import logging
 import smtplib
 import ssl
 from concurrent.futures import Future, ThreadPoolExecutor
-from email.mime.text import MIMEText
+from email.message import EmailMessage
 from ipaddress import ip_address
 from socket import getaddrinfo
 from typing import Callable, Any, Dict
@@ -21,6 +21,13 @@ from urllib.parse import urlparse
 import requests
 
 from .buywander_api import auction_url
+from .keyword_digest_email import (
+    DigestListing,
+    browse_listing_url,
+    listing_photo,
+    public_app_origin,
+    render_keyword_email,
+)
 from ..services.notification_encryption import decrypt_notifications
 
 log = logging.getLogger(__name__)
@@ -95,15 +102,19 @@ def notify_max_bid_exceeded(
 
 
 def notify_keyword_digest(
-    cfg: dict, channel: str, matches: list[tuple[dict, set[str]]]
+    cfg: dict, channel: str, matches: list[tuple[dict, set[str], str]]
 ) -> None:
     """Send one keyword digest on the dedicated watcher thread."""
     count = len(matches)
     subject = f"Keyword digest: {count} new " + (
         "auction" if count == 1 else "auctions"
     )
-    blocks = []
-    for auction, keywords in matches:
+    email = channel == "smtp"
+    origin = public_app_origin() if email else None
+    if email and not origin:
+        log.warning("Keyword digest links omitted; configure PUBLIC_APP_URL")
+    listings = []
+    for auction, keywords, login_id in matches:
         item = auction.get("item") or {}
         title = str(item.get("title") or auction.get("handle") or "Untitled auction")
         bid = (auction.get("winningBid") or {}).get("amount") or 0
@@ -112,10 +123,19 @@ def notify_keyword_digest(
         except (TypeError, ValueError):
             price = "Unavailable"
         terms = ", ".join(sorted(keywords, key=str.casefold))
-        blocks.append(
-            f"{title[:220]}\nMatches: {terms[:150]}\nCurrent bid: {price}\n{auction_url(auction)}"
+        listings.append(
+            DigestListing(
+                title=title[:220],
+                keywords=terms[:150],
+                bid=price,
+                url=browse_listing_url(origin, auction.get("id", ""), login_id)
+                if email
+                else auction_url(auction),
+                photo=listing_photo(item) if email else None,
+            )
         )
 
+    blocks = [listing.text() for listing in listings]
     limit = {"telegram": 4000, "pushover": 1000}.get(channel)
     if limit is not None:
         # Leave room for the subject and for the count that did not fit.
@@ -132,7 +152,11 @@ def notify_keyword_digest(
 
     try:
         _send_channel(
-            channel, cfg["notifications"][channel], subject, "\n\n".join(blocks)
+            channel,
+            cfg["notifications"][channel],
+            subject,
+            "\n\n".join(blocks),
+            html=render_keyword_email(subject, listings) if email else None,
         )
     except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused):
         raise
@@ -148,14 +172,19 @@ def send_test(channel: str, ch_cfg: dict, subject: str, body: str):
     _send_channel(channel, ch_cfg, subject, body)
 
 
-def _send_channel(channel: str, ch_cfg: dict, subject: str, body: str) -> None:
+def _send_channel(
+    channel: str, ch_cfg: dict, subject: str, body: str, *, html: str | None = None
+) -> None:
     fn = _CHANNEL_MAP.get(channel)
     if not fn:
         raise ValueError(f"Unknown channel: {channel}")
     # Decrypt credential fields in the channel config
     ch_cfg = decrypt_notifications({"notifications": {channel: ch_cfg}})
     ch_cfg = ch_cfg.get("notifications", {}).get(channel, {})
-    fn(ch_cfg, subject, body)
+    if channel == "smtp" and html is not None:
+        fn(ch_cfg, subject, body, html=html)
+    else:
+        fn(ch_cfg, subject, body)
 
 
 # ── Internal ─────────────────────────────────────────────────────────────────
@@ -317,7 +346,7 @@ def _send_telegram(cfg: dict, subject: str, body: str):
     )
 
 
-def _send_smtp(cfg: dict, subject: str, body: str):
+def _send_smtp(cfg: dict, subject: str, body: str, *, html: str | None = None):
     host = cfg.get("host", "smtp.gmail.com")
     port = _safe_int(cfg.get("port", 587), 587)
     username = cfg.get("username", "")
@@ -327,10 +356,13 @@ def _send_smtp(cfg: dict, subject: str, body: str):
     use_tls = cfg.get("use_tls", True)
     if not from_addr or not to_addr:
         raise ValueError("SMTP requires a sender and recipient address.")
-    msg = MIMEText(body)
+    msg = EmailMessage()
     msg["Subject"] = subject
     msg["From"] = from_addr
     msg["To"] = to_addr
+    msg.set_content(body)
+    if html is not None:
+        msg.add_alternative(html, subtype="html")
     needs_auth = bool(username and password and username.lower() not in ("", "none"))
     accepted = False
     try:

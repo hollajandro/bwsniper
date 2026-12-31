@@ -65,6 +65,9 @@ WEB_PORT=80
 # CORS origins (comma-separated)
 CORS_ORIGINS=http://localhost,https://yourdomain.com
 
+# Browser-facing BwSniper origin for keyword digest links.
+PUBLIC_APP_URL=https://yourdomain.com
+
 # Log level
 LOG_LEVEL=INFO
 

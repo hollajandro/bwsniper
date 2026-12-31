@@ -1,141 +1,214 @@
 import json
-from collections import defaultdict
-from concurrent.futures import Future
+from datetime import datetime, timezone
 from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 from requests import HTTPError, Response
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
 
 import app.services.keyword_watcher as watcher
+from app.db.models import Base, BuyWanderLogin, KeywordDigestState, User, UserConfig
 
-original_notify_keyword_match = watcher.notification_service.notify_keyword_match
+original_notify_keyword_digest = watcher.notification_service.notify_keyword_digest
+START = 1_800_000_000
 
 
-def resolved(result):
-    future = Future()
-    future.set_result(result)
-    return future
+def listing(auction_id, timestamp=START + 10, title="Camera"):
+    return {
+        "id": auction_id,
+        "item": {"title": title},
+        "winningBid": {"amount": 3},
+        "startDate": datetime.fromtimestamp(timestamp, timezone.utc).isoformat(),
+    }
 
 
 @pytest.fixture
-def scan(monkeypatch):
-    login = SimpleNamespace(user_id="user-1", encrypted_cookies="cookies")
+def scan(monkeypatch, tmp_path):
+    url = f"sqlite:///{tmp_path / 'digest.db'}"
+    engine = create_engine(url)
+    Base.metadata.create_all(engine)
+    sessions = sessionmaker(bind=engine)
     config = {
         "notifications": {"keyword_watches": ["camera"], "smtp": {"enabled": True}}
     }
-    query = Mock()
-    query.join.return_value = query
-    query.filter.return_value = query
-    query.all.return_value = [(login, SimpleNamespace(config_json=json.dumps(config)))]
-    db = SimpleNamespace(query=lambda *_args: query, close=Mock())
-    notify = Mock(return_value=[resolved(True)])
+    with sessions.begin() as db:
+        db.add(User(id="user-1", email="user@example.invalid", password_hash="unused"))
+    with sessions.begin() as db:
+        db.add(
+            BuyWanderLogin(
+                id="login-1",
+                user_id="user-1",
+                bw_email="bw@example.invalid",
+                encrypted_password="unused",
+                is_active=True,
+            )
+        )
+        db.add(UserConfig(user_id="user-1", config_json=json.dumps(config)))
+    clock = Mock(return_value=START)
     session = Mock()
-    monkeypatch.setattr(watcher, "SessionLocal", lambda: db)
+    notify = Mock()
+    monkeypatch.setattr(watcher, "SessionLocal", sessions)
+    monkeypatch.setattr(watcher, "time", SimpleNamespace(time=clock))
     monkeypatch.setattr(watcher, "create_bw_session", lambda _cookies: session)
-    monkeypatch.setattr(watcher, "_seen", defaultdict(dict))
-    monkeypatch.setattr(watcher, "_pending", set())
-    search = Mock(
-        return_value={
-            "items": [
-                {
-                    "id": "auction-1",
-                    "item": {"title": "Camera", "handle": None},
-                    "winningBid": {"amount": 3},
-                }
-            ],
-        },
-    )
+    search = Mock(return_value={"items": [listing("auction-1")]})
     monkeypatch.setattr(watcher, "fetch_active_auctions", search)
-    monkeypatch.setattr(watcher.notification_service, "notify_keyword_match", notify)
-    return SimpleNamespace(
-        notify=notify, config=config, lookup=search, session=session, login=login, db=db
+    monkeypatch.setattr(watcher.notification_service, "notify_keyword_digest", notify)
+    yield SimpleNamespace(
+        notify=notify,
+        config=config,
+        lookup=search,
+        session=session,
+        sessions=sessions,
+        url=url,
+        clock=clock,
     )
+    engine.dispose()
 
 
-def test_keyword_scan_consumes_normalized_search_items_and_deduplicates(scan):
-    watcher._scan_once()
-    watcher._scan_once()
-
-    scan.notify.assert_called_once_with(
-        scan.config,
-        "camera",
-        "Camera",
-        3,
-        "https://www.buywander.com/auctions?auctionId=auction-1",
-    )
-    assert scan.db.close.call_count == 2
+def update_config(scan):
+    with scan.sessions.begin() as db:
+        db.query(UserConfig).one().config_json = json.dumps(scan.config)
 
 
-def test_keyword_scan_skips_fallback_results_without_marking_them_seen(scan):
-    scan.config["notifications"]["keyword_watches"] = ["ddr"]
-    scan.db.query().all()[0][1].config_json = json.dumps(scan.config)
-    ribbon = {
-        "id": "ribbon",
-        "item": {"title": "RRKTP 12Pcs Glitter Star Dots Brown Velvet Ribbon Bows"},
-    }
-    memory = {"id": "memory", "item": {"title": "32GB Memory Kit"}}
-    scan.lookup.side_effect = [
-        {"isFallback": True, "items": [ribbon, memory]},
-        {"isFallback": False, "items": [memory]},
-    ]
-
+def start_digest(scan):
     watcher._scan_once()
     scan.notify.assert_not_called()
+    scan.clock.return_value += 600
 
+
+def test_new_listings_are_batched_across_keywords_and_logins_and_persisted(
+    scan, monkeypatch
+):
+    scan.config["notifications"]["keyword_watches"] = ["camera", "mirrorless"]
+    update_config(scan)
+    with scan.sessions.begin() as db:
+        db.add(
+            BuyWanderLogin(
+                id="login-2",
+                user_id="user-1",
+                bw_email="other@example.invalid",
+                encrypted_password="unused",
+                is_active=True,
+            )
+        )
+    start_digest(scan)
+    old = listing("existing", START - 60)
+    camera = listing("camera")
+    lens = listing("lens", title="Camera Lens")
+    scan.lookup.return_value = {"items": [old, camera, lens]}
     watcher._scan_once()
     scan.notify.assert_called_once_with(
         scan.config,
-        "ddr",
-        "32GB Memory Kit",
-        0,
-        "https://www.buywander.com/auctions?auctionId=memory",
+        "smtp",
+        [(camera, {"camera", "mirrorless"}), (lens, {"camera", "mirrorless"})],
     )
+    with scan.sessions() as db:
+        assert set(db.get(KeywordDigestState, "user-1").delivered["smtp"]) == {
+            "camera",
+            "lens",
+        }
+
+    # Fresh DB engine against the same persisted database.
+    restarted = create_engine(scan.url)
+    monkeypatch.setattr(watcher, "SessionLocal", sessionmaker(bind=restarted))
+    try:
+        watcher._scan_once()
+        scan.notify.assert_called_once()
+    finally:
+        restarted.dispose()
 
 
-def test_keyword_scan_refreshes_an_expired_session(scan, monkeypatch):
+def test_keyword_scan_skips_fallback_and_follows_cursor_after_refresh(
+    scan, monkeypatch
+):
+    start_digest(scan)
     response = Response()
     response.status_code = 401
     renewed = Mock()
-    refresh = Mock(return_value=renewed)
+    login_ids = []
+
+    def renew(login, _db):
+        login_ids.append(login.id)
+        return renewed
+
+    refresh = Mock(side_effect=renew)
     monkeypatch.setattr(watcher, "reauth_bw_login", refresh)
-    scan.lookup.side_effect = [HTTPError(response=response), scan.lookup.return_value]
+    ribbon = listing(
+        "ribbon", title="RRKTP 12Pcs Glitter Star Dots Brown Velvet Ribbon Bows"
+    )
+    cursor = {"auctions": [1, "auction-1"]}
+    first = listing("first")
+    second = listing("second")
+    scan.lookup.side_effect = [
+        {"isFallback": True, "items": [ribbon], "cursor": cursor},
+        HTTPError(response=response),
+        {"items": [first], "cursor": cursor},
+        {"items": [second]},
+    ]
+    watcher._scan_once()
+    scan.notify.assert_not_called()
     watcher._scan_once()
 
-    refresh.assert_called_once_with(scan.login, scan.db)
+    refresh.assert_called_once()
+    assert login_ids == ["login-1"]
     assert [call.args[0] for call in scan.lookup.call_args_list] == [
         scan.session,
+        scan.session,
+        renewed,
         renewed,
     ]
+    assert scan.lookup.call_args.kwargs["cursor"] == cursor
+    scan.notify.assert_called_once_with(
+        scan.config, "smtp", [(first, {"camera"}), (second, {"camera"})]
+    )
+
+
+def test_keyword_scan_retries_only_the_channel_that_failed(scan):
+    scan.config["notifications"]["telegram"] = {"enabled": True}
+    update_config(scan)
+    start_digest(scan)
+    scan.notify.side_effect = [RuntimeError("provider rejected"), None, None]
+    watcher._scan_once()
+    watcher._scan_once()
+    watcher._scan_once()
+    assert [call.args[1] for call in scan.notify.call_args_list] == [
+        "telegram",
+        "smtp",
+        "telegram",
+    ]
+
+
+def test_keyword_scan_does_not_retry_an_unconfirmed_delivery(scan):
+    start_digest(scan)
+    scan.notify.side_effect = (
+        watcher.notification_service.NotificationDeliveryUnconfirmed(
+            "Timed out after sending"
+        )
+    )
+
+    watcher._scan_once()
+    watcher._scan_once()
+
     scan.notify.assert_called_once()
-
-
-def test_keyword_scan_retries_failed_delivery_but_not_in_flight_or_accepted(scan):
-    pending = Future()
-    scan.notify.side_effect = [[pending], [resolved(True)]]
-    watcher._scan_once()
-    watcher._scan_once()
-    assert scan.notify.call_count == 1
-    pending.set_result(False)
-    watcher._scan_once()
-    watcher._scan_once()
-    assert scan.notify.call_count == 2
 
 
 def test_keyword_watcher_can_stop_and_join():
     thread = watcher.KeywordWatcher()
+    assert thread.interval == 600
     thread.start()
     thread.stop()
     thread.join(timeout=1)
     assert not thread.is_alive()
 
 
-def test_keyword_scan_dispatches_a_matching_email_and_deduplicates(scan, monkeypatch):
+def test_keyword_scan_sends_one_email_with_all_new_matches(scan, monkeypatch):
     notifications = watcher.notification_service
     monkeypatch.setattr(
         notifications,
-        "notify_keyword_match",
-        original_notify_keyword_match,
+        "notify_keyword_digest",
+        original_notify_keyword_digest,
     )
     scan.config["notifications"]["smtp"].update(
         host="relay.example.invalid",
@@ -144,17 +217,16 @@ def test_keyword_scan_dispatches_a_matching_email_and_deduplicates(scan, monkeyp
         from_addr="alerts@example.invalid",
         to_addr="user@example.invalid",
     )
-    row = scan.db.query().all()[0][1]
-    row.config_json = json.dumps(scan.config)
+    update_config(scan)
+    start_digest(scan)
+    scan.lookup.return_value = {
+        "items": [listing("auction-1"), listing("auction-2", title="Camera Lens")]
+    }
     smtp = Mock()
     smtp.__enter__ = Mock(return_value=smtp)
     smtp.__exit__ = Mock(return_value=False)
     connect = Mock(return_value=smtp)
     monkeypatch.setattr(notifications.smtplib, "SMTP", connect)
-    executor = Mock()
-    executor.submit.side_effect = lambda fn, *args: resolved(fn(*args))
-    monkeypatch.setattr(notifications, "_pool", executor)
-
     watcher._scan_once()
     watcher._scan_once()
 
@@ -162,5 +234,7 @@ def test_keyword_scan_dispatches_a_matching_email_and_deduplicates(scan, monkeyp
     smtp.starttls.assert_not_called()
     smtp.send_message.assert_called_once()
     message = smtp.send_message.call_args.args[0]
-    assert message["Subject"] == "New auction: camera"
-    assert "Camera" in message.get_payload()
+    assert message["Subject"] == "Keyword digest: 2 new auctions"
+    assert "Camera Lens" in message.get_payload()
+    assert "auctionId=auction-1" in message.get_payload()
+    assert "auctionId=auction-2" in message.get_payload()

@@ -2,8 +2,8 @@
 backend/app/services/notification_service.py — Multi-channel notification dispatch.
 
 Sends notifications via Telegram, SMTP, Pushover, and Gotify.
-All sends run via a bounded thread pool so they never block the worker
-and cannot exhaust system threads.
+Snipe notifications use a bounded pool. Keyword digests are sent by their
+dedicated watcher thread.
 
 Extracted from the original bw/notifications.py.
 """
@@ -20,6 +20,7 @@ from urllib.parse import urlparse
 
 import requests
 
+from .buywander_api import auction_url
 from ..services.notification_encryption import decrypt_notifications
 
 log = logging.getLogger(__name__)
@@ -28,10 +29,14 @@ log = logging.getLogger(__name__)
 _pool = ThreadPoolExecutor(max_workers=8, thread_name_prefix="notif")
 
 
-def any_enabled(cfg: dict) -> bool:
-    """True if at least one notification channel is enabled."""
+class NotificationDeliveryUnconfirmed(RuntimeError):
+    """The provider may have accepted a message before the connection failed."""
+
+
+def enabled_channels(cfg: dict) -> tuple[str, ...]:
+    """Return the enabled notification channels."""
     notif = cfg.get("notifications", {})
-    return any(notif.get(ch, {}).get("enabled") for ch in _CHANNEL_MAP)
+    return tuple(ch for ch in _CHANNEL_MAP if notif.get(ch, {}).get("enabled"))
 
 
 def notify_reminder(
@@ -89,13 +94,50 @@ def notify_max_bid_exceeded(
     _dispatch(cfg, subject, body, log_fn)
 
 
-def notify_keyword_match(
-    cfg: dict, keyword: str, title: str, cur_bid: float, url: str
-) -> list[Future[bool]]:
-    """Keyword watch: a new auction matching a keyword was found."""
-    subject = f"New auction: {keyword}"
-    body = f'Keyword: "{keyword}"\nTitle: {title}\nCurrent bid: ${cur_bid:.2f}\n{url}'
-    return _dispatch(cfg, subject, body)
+def notify_keyword_digest(
+    cfg: dict, channel: str, matches: list[tuple[dict, set[str]]]
+) -> None:
+    """Send one keyword digest on the dedicated watcher thread."""
+    count = len(matches)
+    subject = f"Keyword digest: {count} new " + (
+        "auction" if count == 1 else "auctions"
+    )
+    blocks = []
+    for auction, keywords in matches:
+        item = auction.get("item") or {}
+        title = str(item.get("title") or auction.get("handle") or "Untitled auction")
+        bid = (auction.get("winningBid") or {}).get("amount") or 0
+        try:
+            price = f"${float(bid):.2f}"
+        except (TypeError, ValueError):
+            price = "Unavailable"
+        terms = ", ".join(sorted(keywords, key=str.casefold))
+        blocks.append(
+            f"{title[:220]}\nMatches: {terms[:150]}\nCurrent bid: {price}\n{auction_url(auction)}"
+        )
+
+    limit = {"telegram": 4000, "pushover": 1000}.get(channel)
+    if limit is not None:
+        # Leave room for the subject and for the count that did not fit.
+        remaining = limit - 90
+        shown = []
+        for block in blocks:
+            remaining -= len(block.encode("utf-8")) + 2
+            if remaining < 0:
+                break
+            shown.append(block)
+        if len(shown) < count:
+            shown.append(f"{count - len(shown)} more matches. Open Browse to see them.")
+        blocks = shown
+
+    try:
+        _send_channel(
+            channel, cfg["notifications"][channel], subject, "\n\n".join(blocks)
+        )
+    except (smtplib.SMTPResponseException, smtplib.SMTPRecipientsRefused):
+        raise
+    except OSError as exc:
+        raise NotificationDeliveryUnconfirmed(type(exc).__name__) from None
 
 
 def send_test(channel: str, ch_cfg: dict, subject: str, body: str):
@@ -103,6 +145,10 @@ def send_test(channel: str, ch_cfg: dict, subject: str, body: str):
 
     ch_cfg values may be encrypted — decrypt them before passing to senders.
     """
+    _send_channel(channel, ch_cfg, subject, body)
+
+
+def _send_channel(channel: str, ch_cfg: dict, subject: str, body: str) -> None:
     fn = _CHANNEL_MAP.get(channel)
     if not fn:
         raise ValueError(f"Unknown channel: {channel}")
@@ -255,7 +301,7 @@ def _post_notification(url: str, **kwargs) -> None:
             raise RuntimeError(
                 f"Notification provider returned HTTP {ex.response.status_code}"
             ) from None
-        raise RuntimeError(
+        raise NotificationDeliveryUnconfirmed(
             f"Notification request failed ({type(ex).__name__})"
         ) from None
 
@@ -286,19 +332,26 @@ def _send_smtp(cfg: dict, subject: str, body: str):
     msg["From"] = from_addr
     msg["To"] = to_addr
     needs_auth = bool(username and password and username.lower() not in ("", "none"))
-    with smtplib.SMTP(host, port, timeout=15) as s:
-        if use_tls:
-            ctx = ssl.create_default_context()
-            s.starttls(context=ctx)
-        if needs_auth:
-            try:
-                s.login(username, password)
-            except smtplib.SMTPNotSupportedError:
-                log.warning(
-                    "SMTP server %s does not support AUTH — sending unauthenticated",
-                    host,
-                )
-        s.send_message(msg)
+    accepted = False
+    try:
+        with smtplib.SMTP(host, port, timeout=15) as s:
+            if use_tls:
+                ctx = ssl.create_default_context()
+                s.starttls(context=ctx)
+            if needs_auth:
+                try:
+                    s.login(username, password)
+                except smtplib.SMTPNotSupportedError:
+                    log.warning(
+                        "SMTP server %s does not support AUTH — sending unauthenticated",
+                        host,
+                    )
+            s.send_message(msg)
+            accepted = True
+    except OSError:
+        if not accepted:
+            raise
+        # A failed SMTP QUIT does not undo an accepted message.
 
 
 def _send_pushover(cfg: dict, subject: str, body: str):

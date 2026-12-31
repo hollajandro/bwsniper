@@ -1,4 +1,5 @@
-from unittest.mock import Mock
+import smtplib
+from unittest.mock import MagicMock, Mock
 
 import pytest
 from requests import HTTPError, Response
@@ -29,3 +30,22 @@ def test_smtp_missing_recipient_is_not_reported_as_delivered():
         notifications.send_test(
             "smtp", {"from_addr": "audit@example.invalid"}, "Test", "Camera"
         )
+
+
+def test_smtp_quit_failure_after_acceptance_does_not_trigger_retry(monkeypatch):
+    smtp = MagicMock()
+    smtp.__exit__.side_effect = smtplib.SMTPServerDisconnected("QUIT failed")
+    monkeypatch.setattr(notifications.smtplib, "SMTP", Mock(return_value=smtp))
+
+    notifications.send_test(
+        "smtp",
+        {
+            "from_addr": "from@example.invalid",
+            "to_addr": "to@example.invalid",
+            "use_tls": False,
+        },
+        "Test",
+        "Camera",
+    )
+
+    smtp.__enter__.return_value.send_message.assert_called_once()

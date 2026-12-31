@@ -15,6 +15,7 @@ from sqlalchemy import (
     ForeignKey,
     Index,
     Integer,
+    JSON,
     String,
     Text,
 )
@@ -327,6 +328,18 @@ class UserConfig(Base):
     )
 
     user: Mapped["User"] = relationship("User", back_populates="config")
+
+
+class KeywordDigestState(Base):
+    __tablename__ = "keyword_digest_state"
+
+    user_id: Mapped[str] = mapped_column(
+        String(36), ForeignKey("users.id", ondelete="CASCADE"), primary_key=True
+    )
+    started_at: Mapped[float] = mapped_column(Float, nullable=False)
+    delivered: Mapped[dict[str, dict[str, float]]] = mapped_column(
+        JSON, nullable=False, default=dict
+    )
 
 
 class EventLog(Base):

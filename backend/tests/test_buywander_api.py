@@ -138,6 +138,7 @@ def test_search_unwraps_auctions_and_round_trips_structured_cursor():
                     ],
                     "cursor": cursor,
                     "totalCount": 100,
+                    "isFallback": True,
                 },
             )
         ]
@@ -151,6 +152,7 @@ def test_search_unwraps_auctions_and_round_trips_structured_cursor():
     assert result["cursor"] == cursor
     assert result["hasNextPage"] is True
     assert result["totalCount"] == 100
+    assert result["isFallback"] is True
 
 
 def test_search_stops_when_current_api_returns_no_cursor():

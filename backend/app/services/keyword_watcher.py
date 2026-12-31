@@ -160,6 +160,8 @@ def _scan_once():
                         bw_session.close()
                         bw_session = session
                         result = with_retry(fetch)
+                    if isinstance(result, dict) and result.get("isFallback") is True:
+                        continue
                     auctions = (
                         result.get("items", []) if isinstance(result, dict) else result
                     )

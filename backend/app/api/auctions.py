@@ -27,8 +27,7 @@ log = logging.getLogger(__name__)
 router = APIRouter(prefix="/auctions", tags=["auctions"])
 
 
-def _get_bw_session(db: Session, user: User, login_id: str):
-    """Resolve a BW login and build a session, or 404."""
+def _get_bw_login(db: Session, user: User, login_id: str) -> BuyWanderLogin:
     login = (
         db.query(BuyWanderLogin)
         .filter(
@@ -40,6 +39,14 @@ def _get_bw_session(db: Session, user: User, login_id: str):
     )
     if not login:
         raise HTTPException(status_code=404, detail="BuyWander login not found.")
+    return login
+
+
+def _get_bw_session(db: Session, user: User, login_id: str):
+    """Authorize the account, then release the database before BuyWander I/O."""
+    login = _get_bw_login(db, user, login_id)
+    # These read-only routes do not need the auth transaction while waiting upstream.
+    db.close()
     return create_bw_session(login.encrypted_cookies), login
 
 
@@ -52,7 +59,7 @@ def search_auctions(
     bw_session, login = _get_bw_session(db, user, params.login_id)
     search = params.search.strip()
 
-    def fetch():
+    def fetch(customer_id: str | None):
         result = fetch_active_auctions(
             bw_session,
             page=params.page,
@@ -67,7 +74,7 @@ def search_auctions(
             auction_filter=params.auction_filter,
             watching=params.watching,
             buy_now=params.buy_now,
-            customer_id=login.customer_id or "",
+            customer_id=customer_id or "",
             store_location_ids=params.store_location_ids or None,
             min_retail_price=params.min_retail_price,
             max_retail_price=params.max_retail_price,
@@ -84,12 +91,17 @@ def search_auctions(
 
     try:
         try:
-            return fetch()
+            return fetch(login.customer_id)
         except requests.HTTPError as ex:
             if ex.response is None or ex.response.status_code != 401:
                 raise
+            login = _get_bw_login(db, user, params.login_id)
+            customer_id = login.customer_id
             bw_session = reauth_bw_login(login, db)
-            return fetch()
+            db.close()
+            return fetch(customer_id)
+    except HTTPException:
+        raise
     except BuyWanderCredentialDecryptError as ex:
         raise HTTPException(status_code=409, detail=str(ex))
     except Exception as ex:

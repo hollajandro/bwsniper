@@ -4,8 +4,12 @@ from unittest.mock import Mock
 import pytest
 import requests
 from fastapi import HTTPException
+from sqlalchemy import create_engine
+from sqlalchemy.orm import Session
+from sqlalchemy.pool import QueuePool
 
 import app.api.auctions as routes
+from app.db.models import Base, BuyWanderLogin, User
 from app.db.schemas import AuctionSearchParams
 from app.services.auth_service import BuyWanderCredentialDecryptError
 
@@ -22,6 +26,7 @@ def setup_search(monkeypatch, outcomes):
     fetch = Mock(side_effect=outcomes)
     refresh = Mock(return_value=object())
     monkeypatch.setattr(routes, "_get_bw_session", lambda *_args: (old_session, login))
+    monkeypatch.setattr(routes, "_get_bw_login", lambda *_args: login)
     monkeypatch.setattr(routes, "fetch_active_auctions", fetch)
     monkeypatch.setattr(routes, "reauth_bw_login", refresh)
     return old_session, login, fetch, refresh
@@ -31,7 +36,7 @@ def search():
     return routes.search_auctions(
         AuctionSearchParams(login_id="login-1", watching=True),
         user=SimpleNamespace(id="user-1"),
-        db=SimpleNamespace(),
+        db=Mock(),
     )
 
 
@@ -79,7 +84,7 @@ def test_browse_search_hides_only_fallback_pages_for_typed_queries(
             login_id="login-1", search=query, buy_now=buy_now, page=page
         ),
         user=SimpleNamespace(id="user-1"),
-        db=SimpleNamespace(),
+        db=Mock(),
     )
 
     assert fetch.call_args.kwargs["search"] == query.strip()
@@ -131,3 +136,54 @@ def test_search_reports_when_stored_credentials_need_updating(monkeypatch):
 
     assert error.value.status_code == 409
     assert "Update this login's password" in error.value.detail
+
+
+@pytest.mark.parametrize("route", ["detail", "search", "locations"])
+def test_catalog_requests_release_db_connection_before_calling_buywander(
+    monkeypatch, route
+):
+    engine = create_engine(
+        "sqlite://", poolclass=QueuePool, pool_size=1, max_overflow=0
+    )
+    try:
+        Base.metadata.create_all(engine)
+        with Session(engine) as db:
+            db.add(
+                User(id="user-1", email="user@example.invalid", password_hash="unused")
+            )
+            db.add(
+                BuyWanderLogin(
+                    id="login-1",
+                    user_id="user-1",
+                    bw_email="bw@example.invalid",
+                    encrypted_password="unused",
+                    customer_id="customer-1",
+                )
+            )
+            db.commit()
+
+        def upstream(*_args, **kwargs):
+            assert engine.pool.checkedout() == 0
+            if route == "search":
+                assert kwargs["customer_id"] == "customer-1"
+            with Session(engine) as db:
+                assert db.get(User, "user-1") is not None
+            return {"items": []}
+
+        monkeypatch.setattr(routes, "get_auction", upstream)
+        monkeypatch.setattr(routes, "fetch_active_auctions", upstream)
+        monkeypatch.setattr(routes, "fetch_store_locations", upstream)
+        with Session(engine) as db:
+            user = db.get(User, "user-1")
+            assert engine.pool.checkedout() == 1
+            if route == "detail":
+                result = routes.auction_detail("auction-1", "login-1", user, db)
+            elif route == "search":
+                result = routes.search_auctions(
+                    AuctionSearchParams(login_id="login-1"), user, db
+                )
+            else:
+                result = routes.list_locations("login-1", user, db)
+            assert result == {"items": []}
+    finally:
+        engine.dispose()

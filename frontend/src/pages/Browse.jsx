@@ -18,6 +18,7 @@ import { useWebSocket } from '../hooks/useWebSocket'
 import { useAuth } from '../context/AuthContext'
 import { buyWanderAuctionUrl, buyWanderOfferUrl } from '../utils/buywander'
 import { getAllImgs } from '../utils/images'
+import { hydrateAuctionDetails } from '../utils/auctionDetailHydration'
 import { DialogPanel, activateOnEnterOrSpace } from '../components/a11y'
 import { SellerNotes, sellerNotesFor } from '../components/SellerNotes'
 
@@ -1430,24 +1431,26 @@ export default function Browse() {
     return m
   }, [snipes])
   const snipedAuctionIds = useMemo(() => (
-    [...new Set(snipes.map(s => s.auction_uuid || s.handle).filter(Boolean))]
-  ), [snipes])
+    snipedMode
+      ? [...new Set(snipes
+        .filter(snipe => ['Loading', 'Watching', 'Sniped'].includes(snipe.status))
+        .map(snipe => snipe.auction_uuid || snipe.handle).filter(Boolean))]
+      : []
+  ), [snipes, snipedMode])
   const snipedAuctionIdsKey = snipedAuctionIds.join(',')
 
   useEffect(() => {
-    if (!loginId || !snipedAuctionIds.length) {
-      setSnipedAuctionItems([])
-      return undefined
-    }
-    let cancelled = false
-    Promise.all(snipedAuctionIds.map(async auctionId => {
-      const response = await get(`/auctions/${encodeURIComponent(auctionId)}?login_id=${encodeURIComponent(loginId)}`)
-      return response.ok ? response.json() : null
-    })).then(results => {
-      if (!cancelled) setSnipedAuctionItems(uniqueAuctions(results.filter(Boolean)))
-    })
-    return () => { cancelled = true }
-  }, [get, loginId, snipedAuctionIdsKey])
+    setSnipedAuctionItems([])
+    if (activeTab !== TABS.LIVE || !loginId || !snipedAuctionIds.length) return undefined
+    const controller = new AbortController()
+    const { signal } = controller
+    const hydrated = []
+    hydrateAuctionDetails(snipedAuctionIds, { get, loginId, signal, onDetail: item => hydrated.push(item) })
+      .then(() => {
+        if (!signal.aborted) setSnipedAuctionItems(uniqueAuctions(hydrated))
+      })
+    return () => controller.abort()
+  }, [activeTab, get, loginId, snipedAuctionIdsKey])
 
   const recentIdsMissingImages = useMemo(() => {
     const hydratedKeys = new Set(recentDetailItems.flatMap(auctionIdentityKeys))
@@ -1462,25 +1465,16 @@ export default function Browse() {
     if (activeTab !== TABS.RECENT || !loginId || !recentIdsMissingImages.length) {
       return undefined
     }
-    let cancelled = false
-    let nextIndex = 0
+    const controller = new AbortController()
     const hydrated = []
-    async function worker() {
-      while (!cancelled && nextIndex < recentIdsMissingImages.length) {
-        const auctionId = recentIdsMissingImages[nextIndex++]
-        try {
-          const response = await get(`/auctions/${encodeURIComponent(auctionId)}?login_id=${encodeURIComponent(loginId)}`)
-          if (response.ok) hydrated.push(await response.json())
-        } catch {
-          // Keep the saved summary when an old auction can no longer be fetched.
-        }
+    hydrateAuctionDetails(recentIdsMissingImages, { get, loginId, signal: controller.signal, onDetail: item => {
+      if (getItemImage(item.item)) hydrated.push(item)
+    } }).then(() => {
+      if (!controller.signal.aborted && hydrated.length) {
+        setRecentDetailItems(prev => appendUniqueAuctions(prev, hydrated))
       }
-    }
-    const workerCount = Math.min(4, recentIdsMissingImages.length)
-    Promise.all(Array.from({ length: workerCount }, () => worker())).then(() => {
-      if (!cancelled) setRecentDetailItems(uniqueAuctions(hydrated))
     })
-    return () => { cancelled = true }
+    return () => controller.abort()
   }, [activeTab, get, loginId, recentIdsMissingImagesKey])
 
   // Feature 3: Live WebSocket snipe status updates
@@ -1814,35 +1808,25 @@ export default function Browse() {
     if (!watchedMode || !loginId || loading || activeTab !== TABS.LIVE) return undefined
 
     const controller = new AbortController()
-    let nextIndex = 0
     const byKey = new Map()
-    async function worker() {
-      while (!controller.signal.aborted && nextIndex < watchedCacheItems.length) {
-        const saved = watchedCacheItems[nextIndex++]
-        const auctionId = auctionIdentity(saved)
-        if (!auctionId) continue
-        try {
-          const response = await get(`/auctions/${encodeURIComponent(auctionId)}?login_id=${encodeURIComponent(loginId)}`, { signal: controller.signal })
-          if (!response.ok) continue
-          const detail = await response.json()
-          if (controller.signal.aborted) return
-          const auction = {
-            ...saved,
-            ...detail,
-            item: { ...saved.item, ...detail.item },
-            isWatchedCache: false,
-          }
-          for (const key of [...auctionIdentityKeys(saved), ...auctionIdentityKeys(auction)]) {
-            byKey.set(key, auction)
-          }
-          setWatchedDetails({ loginId, byKey: new Map(byKey) })
-        } catch {
-          // Keep the saved snapshot visibly marked as cached on fetch failure.
+    hydrateAuctionDetails(watchedCacheItems.map(auctionIdentity), {
+      get,
+      loginId,
+      signal: controller.signal,
+      onDetail(detail, index) {
+        const saved = watchedCacheItems[index]
+        const auction = {
+          ...saved,
+          ...detail,
+          item: { ...saved.item, ...detail.item },
+          isWatchedCache: false,
         }
-      }
-    }
-    const workerCount = Math.min(4, watchedCacheItems.length)
-    Promise.all(Array.from({ length: workerCount }, () => worker()))
+        for (const key of [...auctionIdentityKeys(saved), ...auctionIdentityKeys(auction)]) {
+          byKey.set(key, auction)
+        }
+        setWatchedDetails({ loginId, byKey: new Map(byKey) })
+      },
+    })
     return () => controller.abort()
   }, [activeTab, get, loginId, loading, watchedMode, watchedCacheItems, watchedRefresh])
 

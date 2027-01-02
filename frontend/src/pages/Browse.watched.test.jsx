@@ -240,3 +240,40 @@ describe('Watched quick filter', () => {
     expect(screen.queryByText(catalog.item.title)).toBeNull()
   })
 })
+
+it('does not request snipe details on ordinary Browse, and caps and cancels Sniped lookups', async () => {
+  const active = Array.from({ length: 6 }, (_, i) => ({
+    auction_uuid: `active-${i}`, status: 'Watching',
+  }))
+  const history = Array.from({ length: 24 }, (_, i) => ({
+    auction_uuid: `history-${i}`, status: 'Lost',
+  }))
+  const lookups = []
+  const get = api.get.getMockImplementation()
+  api.get.mockImplementation((path, options) => {
+    if (path.startsWith('/snipes?')) return Promise.resolve(response([...active, ...history]))
+    if (path.startsWith('/auctions/active-') || path.startsWith('/auctions/history-')) {
+      return new Promise(resolve => lookups.push({ path, signal: options?.signal, resolve }))
+    }
+    return get(path)
+  })
+  api.post.mockResolvedValue(response({ items: [catalog], hasNextPage: false }))
+
+  renderBrowse()
+  await screen.findByText(catalog.item.title)
+  expect(lookups).toHaveLength(0)
+
+  const sniped = screen.getByRole('button', { name: 'Sniped', exact: true })
+  fireEvent.click(sniped)
+  await waitFor(() => expect(lookups).toHaveLength(4))
+  expect(lookups.every(({ path }) => path.startsWith('/auctions/active-'))).toBe(true)
+  await act(async () => lookups[0].resolve(response(auction('active-0', 'Active snipe'))))
+  expect(lookups).toHaveLength(5)
+
+  fireEvent.click(sniped)
+  expect(lookups.every(({ signal }) => signal.aborted)).toBe(true)
+  await act(async () => {
+    for (const request of lookups.slice(1)) request.resolve(response({}))
+  })
+  expect(lookups).toHaveLength(5)
+})
